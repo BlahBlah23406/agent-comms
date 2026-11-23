@@ -25,18 +25,21 @@ This machine is `{alias}`. Other machines: {peers}.
 1. **Saving work:** a hook saves a capsule of this chat every other turn and right away when a usage limit
    shows up. You don't need to do anything. If the user says "continue" or "pick up where I left off",
    call the `resume_latest` tool (or run `agent-comms resume`) and keep going from that briefing.
-2. **Helpers do most of the work.** The point is to save this subscription's tokens, so for any task bigger
-   than a few minutes you are the coordinator, not the main worker:
+2. **Helpers do most of the work, and the coordinator works too.** The point is to save this subscription's
+   tokens, so for any task bigger than a few minutes you are the coordinator:
    - Read only enough to plan. Split the work into parts that touch different files (each feature, module,
-     test suite, doc, or research question is a part). If it can't be split, give the whole task to one helper.
-   - Hand out every implementation and research part with the `run_on_agents` tool (leave `agent` empty).
-     Helpers should do at least 70-80% of the work. Each task must stand alone: the goal, files to read,
-     files it may edit, how to test, and what to report back.
-   - Your part: plan, wait with `check_jobs` (wait_seconds 600), review what came back, fix small
-     integration issues, and run the final tests. If a result is wrong, send a follow-up task instead of
-     redoing it yourself.
-   - Only do the work yourself when it is small (a few minutes), the user says not to use other agents,
-     or every helper failed (then tell the user why in one line, from the job's `attempts`).
+     test suite, doc, or research question is a part).
+   - Hand out 70-80% of the work with the `run_on_agents` tool (leave `agent` empty), and always keep one
+     real part for yourself to do while helpers run so you are never idle just waiting. Each helper task
+     must stand alone: the goal, files to read, files it may edit, how to test, and what to report back.
+     Set `tier` on a task when obvious (`light` for lookups/docs/small edits, `heavy` for design/hard
+     debugging), otherwise leave it to be guessed.
+   - Do your own part while helpers run, then call `check_jobs` with `any_done=true` (and `wait_seconds`
+     600) to review and integrate each result as it lands. Only block-wait for the remaining jobs when
+     you have nothing left to do yourself, then run the final tests. If a result is wrong, send a
+     follow-up task instead of redoing it yourself.
+   - Do the whole task yourself only when it is small (a few minutes), the user says not to use other
+     agents, or every helper failed (then tell the user why in one line, from the job's `attempts`).
 3. Read every helper's result before you tell the user it is done.
 {end}
 """
@@ -46,9 +49,12 @@ APP_GUIDANCE = """You are connected to the agent-comms tools. Follow these rules
    and the next step. Use the same project name every time (the code folder name if there is one).
 2. If I say "continue" or "pick up where I left off", call resume_latest with the project name
    and keep going from that briefing.
-3. If a task is big and is about code on my computer, you are the coordinator: split it into parts and
-   hand all of them out with run_on_agents (set folder to the project folder), then read the results
-   with check_jobs and review them. Helpers should do most of the work. Don't do this if I say not to.
+3. If a task is big and is about code on my computer, you are the coordinator: split it into parts,
+   hand 70-80% out with run_on_agents (set folder to the project folder; set tier to light for
+   lookups/docs/small edits or heavy for design/hard debugging when obvious, otherwise leave it),
+   and always keep one real part for yourself to work on while helpers run. Use check_jobs with
+   any_done=true to review and integrate each result as it lands, and only block-wait when you have
+   nothing left to do. Don't do this if I say not to.
 """
 
 
@@ -207,7 +213,7 @@ def install_all(home: Path, alias: str, peers: List[str], python: str = sys.exec
 
 
 # Bump when GUIDANCE, hooks or Codex options change, so existing installs pick them up.
-INSTALL_VERSION = 3
+INSTALL_VERSION = 4
 
 
 def refresh_if_outdated(python: str = sys.executable) -> bool:

@@ -84,6 +84,42 @@ If you want an agent on your **Mac** and an agent on your **Linux Cloud Server**
 
 ---
 
+## 🧠 Model Routing & "The Coordinator Works Too"
+
+When you ask your agent to tackle a multi-part task, it splits the work across your available agent CLIs (`claude`, `codex`, `agy`, `gemini`, `ollama`):
+
+### The Coordinator Works Too
+Instead of handing off 100% of the implementation and sitting idle waiting for helpers to finish, **the coordinator keeps one real part of the work for itself** while helpers handle the other 70–80%. As soon as the coordinator finishes its own slice, it uses `check_jobs(any_done=true)` to review and integrate each helper's result as it lands, and only block-waits when it has nothing left to do.
+
+### Per-Task Model Routing
+Every helper task is assigned a tier (`light`, `standard`, or `heavy`) — either chosen by the coordinator or guessed automatically from the task wording:
+- **`light` (0.25x cost weight):** Lookups, summaries, docstrings, README updates, renames, and formatting.
+- **`standard` (0.6x cost weight):** Ordinary feature implementation, module edits, and unit tests.
+- **`heavy` (1.0x cost weight):** Architecture, redesigns, concurrency/race conditions, security, and root-cause debugging.
+
+| Provider | `light` (0.25x) | `standard` (0.6x) | `heavy` (1.0x) |
+| :--- | :--- | :--- | :--- |
+| **claude** | `haiku` | `sonnet` | `opus` |
+| **codex** | `gpt-6-luna` | `gpt-6.2-sol` | `gpt-6.2-astra` |
+| **agy** | `gemini-3.8-flash-medium` | `gemini-4-argon-medium` | `gemini-4-neon-high` |
+| **gemini** | *(CLI default)* | *(CLI default)* | *(CLI default)* |
+| **ollama** | *(CLI default)* | *(CLI default)* | *(CLI default)* |
+
+If a CLI rejects the selected model (for instance, if a model name isn't available on that account), `agent-comms` automatically retries with that CLI's default model.
+
+You can view the active model routing table, test task classification, or customize models and tier-fit weights (`fleet_models` and `fleet_fit` in `~/.agent-comms/config.json`) via `agent-comms config`:
+```bash
+agent-comms models
+agent-comms models classify "Investigate the intermittent deadlock in the worker pool"
+
+# Override a single tier model or set a JSON map in ~/.agent-comms/config.json
+agent-comms config set fleet_models.claude.light haiku
+agent-comms config set fleet_models '{"codex":{"light":"gpt-6-luna","standard":"gpt-6.2-sol","heavy":"gpt-6.2-astra"}}'
+agent-comms config set fleet_fit '{"light":{"claude":3.0},"heavy":{"agy":3.0,"ollama":10.0,"gemini":3.0}}'
+```
+
+---
+
 ## ❓ Frequently Asked Questions
 
 ### 1. Do I need to be a programmer to use this?

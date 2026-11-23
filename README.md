@@ -63,16 +63,43 @@ agent-comms config set autosave_every 3
 
 ## Sharing Work Across Agents
 
-For big tasks, helpers do most of the work. The agent you talk to plans the work, hands it out, reviews the results, and runs the final tests. Helpers can't hand their tasks on. When possible, each task goes to a different provider, and the agent asking for help uses its own provider last so one subscription doesn't pay for everything. It balances work across providers using minutes worked in the last 5 hours as a stand-in for tokens. A usage-limit message like "session limit" rests that agent for an hour and moves the task to another agent. Agents whose sandbox can't start or that aren't logged in on a machine rest 6 hours, and `agent-comms agents` shows why. If a machine can't be reached over SSH, only that machine rests 5 minutes. If every agent tried fails, the failed task lists what each agent hit.
+For big tasks, helpers do most (70–80%) of the work, **and the coordinator works too**. The agent you talk to plans the work, hands out 70–80% of the parts to helpers, and always keeps at least one real part for itself to do while helpers run so it is never idle just waiting. As it finishes its own work, it checks for completed helpers (`check_jobs` with `any_done=true`) to review and integrate results as they land, and only block-waits when it has nothing left to do before running the final tests. Helpers can't hand their tasks on. When possible, each task goes to a different provider, and the agent asking for help uses its own provider last so one subscription doesn't pay for everything. It balances work across providers using tier-weighted minutes worked in the last 5 hours as a stand-in for tokens. A usage-limit message like "session limit" rests that agent for an hour and moves the task to another agent. Agents whose sandbox can't start or that aren't logged in on a machine rest 6 hours, and `agent-comms agents` shows why. If a machine can't be reached over SSH, only that machine rests 5 minutes. If every agent tried fails, the failed task lists what each agent hit.
+
+### Model Routing
+
+Each helper task gets a routing tier — `light`, `standard`, or `heavy` — guessed automatically from the task text (or set explicitly via `--tier` / `--model` on the CLI, or `{task, tier, model}` items in `run_on_agents`). Each provider runs its own model for that tier so quick lookups, docs, and small edits use cheap, fast models while architecture and hard debugging get top models. Work is counted in minutes weighted by tier cost (`light=0.25`, `standard=0.6`, `heavy=1.0`). If a CLI rejects a configured model (unknown or unavailable on that account), the runner automatically falls back to that CLI's own default model.
+
+| Provider | `light` (0.25x) | `standard` (0.6x) | `heavy` (1.0x) |
+| :--- | :--- | :--- | :--- |
+| **claude** | `haiku` | `sonnet` | `opus` |
+| **codex** | `gpt-6-luna` | `gpt-6.2-sol` | `gpt-6.2-astra` |
+| **agy** | `gemini-3.8-flash-medium` | `gemini-4-argon-medium` | `gemini-4-neon-high` |
+| **gemini** | *(CLI default)* | *(CLI default)* | *(CLI default)* |
+| **ollama** | *(CLI default)* | *(CLI default)* | *(CLI default)* |
+
+Inspect the active model table or test how a task string is classified:
+```bash
+agent-comms models
+agent-comms models classify "Summarize the README and fix typos"
+```
+
+Override any provider's tier model or tier-fit preference (`fleet_models` and `fleet_fit` in `~/.agent-comms/config.json`) using `agent-comms config set` (which parses JSON objects or dot-notated keys):
+```bash
+agent-comms config set fleet_models.codex.heavy gpt-6.2-astra
+# or set a full JSON mapping:
+agent-comms config set fleet_models '{"claude":{"light":"haiku","standard":"sonnet","heavy":"opus"}}'
+agent-comms config set fleet_fit '{"light":{"claude":3.0},"heavy":{"agy":3.0,"ollama":10.0,"gemini":3.0}}'
+```
 
 See available agents and their runs and minutes worked in the last 5 hours.
 ```bash
 agent-comms agents
 ```
 
-Hand tasks to other agents in the background (or add `--wait` to wait for results):
+Hand tasks to other agents in the background (or add `--wait` to wait for results, and `--tier` or `--model` to override routing):
 ```bash
 agent-comms run "task one" "task two"
+agent-comms run --tier light "Update the changelog"
 ```
 Use `--agent <slot>` (or `agent` in `run_on_agents`) to pick who goes first; naming your own provider is ignored while other providers are free, and it still moves on to another agent if that one fails.
 

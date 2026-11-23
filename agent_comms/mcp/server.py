@@ -30,7 +30,7 @@ def _fleet():
     that started it, so without this an update only reaches chats opened after it."""
     global _fleet_loaded
     import importlib
-    names = ["agent_comms.fleet.autosave", "agent_comms.fleet.capacity", "agent_comms.fleet.remote", "agent_comms.fleet.runner"]
+    names = ["agent_comms.fleet.autosave", "agent_comms.fleet.capacity", "agent_comms.fleet.remote", "agent_comms.fleet.routing", "agent_comms.fleet.runner"]
     modules = [importlib.import_module(n) for n in names]
     newest = max(Path(m.__file__).stat().st_mtime for m in modules)
     if _fleet_loaded and newest > _fleet_loaded:
@@ -242,11 +242,28 @@ class AgentCommsMCPServer:
             },
             {
                 "name": "run_on_agents",
-                "description": "Hands tasks to other agent CLIs (claude, codex, agy) on this and other machines in the background, so one subscription doesn't pay for everything. For any task bigger than a few minutes, helpers should do most (70-80%) of the work: give them every implementation and research part and keep only planning, review and final testing. Leave `agent` empty: each task goes to a different provider, your own provider is used last, busy machines are skipped, and a task that fails or hits a usage limit moves to another agent by itself. Returns job IDs right away; do your own part meanwhile, then read results with check_jobs.",
+                "description": "Hands tasks to other agent CLIs (claude, codex, agy) on this and other machines in the background, so one subscription doesn't pay for everything. For any task bigger than a few minutes, helpers should do most (70-80%) of the work, while the coordinator keeps at least one part and works on it while helpers run, and is never idle just waiting. Each task gets a tier (light, standard, heavy), guessed from the text if not set; each provider runs its own model for that tier, so light work uses cheap models and spreads quota. Leave `agent` empty: each task goes to a different provider, your own provider is used last, busy machines are skipped, and a task that fails or hits a usage limit moves to another agent by itself. Returns job IDs right away; do your own part meanwhile, then read results with check_jobs.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "tasks": {"type": "array", "items": {"type": "string"}, "description": "One complete, self-contained instruction per helper. Give each helper different files."},
+                        "tasks": {
+                            "type": "array",
+                            "items": {
+                                "anyOf": [
+                                    {"type": "string"},
+                                    {
+                                        "type": "object",
+                                        "properties": {
+                                            "task": {"type": "string", "description": "Complete, self-contained instruction for the helper"},
+                                            "tier": {"type": "string", "enum": ["light", "standard", "heavy"], "description": "Optional routing tier (light, standard, heavy)"},
+                                            "model": {"type": "string", "description": "Optional explicit model override"},
+                                        },
+                                        "required": ["task"],
+                                    },
+                                ]
+                            },
+                            "description": "One complete, self-contained instruction per helper (string or {task, tier, model}). Give each helper different files.",
+                        },
                         "agent": {"type": "string", "description": "Leave empty. Only set it when the user asks for a specific agent. Naming your own provider is ignored while others are free."},
                         "folder": {"type": "string", "description": "Project folder the helpers work in (needed from chat apps)"},
                     },
@@ -255,12 +272,13 @@ class AgentCommsMCPServer:
             },
             {
                 "name": "check_jobs",
-                "description": "Shows the status and output of helper jobs. Set wait_seconds to wait for them to finish.",
+                "description": "Shows the status and output of helper jobs. Set wait_seconds to wait for them to finish. Set any_done=true to return as soon as one job finishes so you can review it while the rest run.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "job_ids": {"type": "array", "items": {"type": "string"}},
                         "wait_seconds": {"type": "integer", "default": 0},
+                        "any_done": {"type": "boolean", "default": False, "description": "Set any_done=true to return as soon as one job finishes so you can review it while the rest run."},
                     },
                     "required": ["job_ids"],
                 },
@@ -516,7 +534,12 @@ class AgentCommsMCPServer:
 
         elif name == "check_jobs":
             runner = _fleet()
-            return await asyncio.to_thread(runner.mcp_check, arguments["job_ids"], arguments.get("wait_seconds", 0))
+            return await asyncio.to_thread(
+                runner.mcp_check,
+                arguments["job_ids"],
+                arguments.get("wait_seconds", 0),
+                any_done=arguments.get("any_done", False),
+            )
 
         elif name == "agent_status":
             runner = _fleet()

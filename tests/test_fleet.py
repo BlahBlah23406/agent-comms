@@ -373,7 +373,7 @@ class TestFleet(unittest.TestCase):
         cwd = self.temp_dir / "work"
         cwd.mkdir(exist_ok=True)
 
-        def fake_build_command(slot, prompt, job_cwd, capsule_id=None, snapshot=False):
+        def fake_build_command(slot, prompt, job_cwd, capsule_id=None, snapshot=False, model=None):
             if slot == "claude@box1":
                 return [sys.executable, "-c", 'import sys; print("BUSY: test"); sys.exit(75)']
             return [sys.executable, "-c", 'print("ok")']
@@ -481,7 +481,7 @@ class TestFleet(unittest.TestCase):
             self.assertEqual(job["output"], "finished")
             self.assertEqual(job["tried"], slots)
             self.assertEqual(job["attempts"], [{
-                "agent": slots[0], "exit_code": 255, "error": "ssh: connection refused",
+                "agent": slots[0], "model": runner.routing.model_for("claude", "standard"), "exit_code": 255, "error": "ssh: connection refused",
             }])
             self.assertEqual(usage["cooldown"], {
                 slot: now + runner.UNREACHABLE_SECONDS for slot in slots[:2]
@@ -516,7 +516,7 @@ class TestFleet(unittest.TestCase):
             usage = runner.load_usage()
             self.assertEqual(job["status"], "failed")
             self.assertEqual(job["exit_code"], 1)
-            self.assertEqual(job["attempts"], [{"agent": "codex", "exit_code": 1, "error": output}])
+            self.assertEqual(job["attempts"], [{"agent": "codex", "model": runner.routing.model_for("codex", "standard"), "exit_code": 1, "error": output}])
             self.assertEqual(usage["cooldown"]["codex"], now + runner.BROKEN_SECONDS)
             self.assertIn("sandbox", usage["reason"]["codex"])
             row, = runner.status()
@@ -659,7 +659,7 @@ class TestFleet(unittest.TestCase):
             runner._record_minutes("claude", 3600)
             runner._record_minutes("claude", 120)
             usage = runner.load_usage()
-            self.assertEqual(usage["minutes"]["claude"], [[now, 10.0], [now, 2.0]])
+            self.assertEqual(usage["minutes"]["claude"], [[now, 10.0, 0.6], [now, 2.0, 0.6]])
 
     def test_tick_near_limit_claude_codex_and_benign(self):
         claude_path = self.temp_dir / "claude_limit.jsonl"
@@ -920,7 +920,7 @@ class TestFleet(unittest.TestCase):
             self.assertEqual(job["status"], "done")
             self.assertEqual(job["agent"], "agy@freebox")
             self.assertEqual(job["attempts"], [{
-                "agent": "claude@busybox", "exit_code": runner.BUSY_EXIT, "error": "BUSY: memory low",
+                "agent": "claude@busybox", "model": runner.routing.model_for("claude", "standard"), "exit_code": runner.BUSY_EXIT, "error": "BUSY: memory low",
             }])
             self.assertEqual(usage["cooldown"], {
                 "claude@busybox": now + runner.BUSY_SECONDS,
@@ -935,6 +935,83 @@ class TestFleet(unittest.TestCase):
                 "The helper checked whether 'You've hit your session limit · resets 5:50pm' matches."
             )
         )
+
+    def test_routing_commands_local_and_remote(self):
+        hosts = [{"name": "box", "ssh": "test@box"}]
+        with patch.object(config_manager, "get", side_effect=lambda k, default=None: hosts if k == "fleet_hosts" else default), patch.object(runner, "_which", side_effect=lambda name: name):
+            for provider, flag in (("claude", "--model"), ("codex", "-m"), ("agy", "--model")):
+                with self.subTest(provider=provider):
+                    local = runner.build_command(provider, "test", str(self.temp_dir), model="chosen")
+                    self.assertEqual(local[:3], [provider, flag, "chosen"])
+                    command = runner.build_command(provider + "@box", "test", str(self.temp_dir), model="chosen")
+                    import shlex
+                    script = shlex.split(command[-1])[-1]
+                    encoded = script.split("remote-run ", 1)[1]
+                    self.assertEqual(json.loads(base64.b64decode(encoded).decode("utf-8"))["cmd"][:3], [provider, flag, "chosen"])
+            self.assertEqual(runner.build_command("ollama", "test", str(self.temp_dir), model="chosen")[:3], ["ollama", "run", "chosen"])
+
+    def test_routing_submit_dicts_and_mcp_rows(self):
+        tasks = ["rename a typo", {"task": "implement feature", "tier": "heavy", "model": "custom"}]
+        with patch.object(config_manager, "config_dir", self.temp_dir), patch.object(runner, "pick", return_value="codex") as pick, patch.object(runner.subprocess, "Popen"), patch.object(runner, "detect_caller", return_value=None):
+            result = json.loads(runner.mcp_run({"tasks": tasks}, str(self.temp_dir)))
+            first, second = result["jobs"]
+            self.assertEqual((first["tier"], second["tier"]), ("light", "heavy"))
+            self.assertEqual(second["model"], "custom")
+            job = runner.read_job(second["job_id"])
+            self.assertEqual(job["model_override"], "custom")
+            self.assertEqual(job["prompt"], "implement feature")
+            self.assertEqual(pick.call_args.kwargs["tier"], "heavy")
+
+    def test_routing_weighted_load_and_legacy_minutes(self):
+        now = time.time()
+        with patch.object(config_manager, "config_dir", self.temp_dir), patch.object(runner, "available_slots", return_value=["claude", "codex"]), patch.object(capacity, "check", return_value={"busy": False}):
+            runner.save_usage({"runs": {}, "cooldown": {}, "minutes": {"claude": [[now, 10, .25]], "codex": [[now, 5]]}})
+            rows = runner.status()
+            self.assertEqual(rows[0]["minutes_last_5h"], 10)
+            self.assertEqual(rows[0]["load_last_5h"], 2.5)
+            self.assertEqual(rows[1]["load_last_5h"], 5)
+            self.assertEqual(runner.pick(tier="standard"), "claude")
+            with patch.object(runner.routing, "fit_penalty", side_effect=lambda agent, tier: 10 if agent == "claude" else 0):
+                self.assertEqual(runner.pick(tier="heavy"), "codex")
+
+    def test_routing_rejected_retry_once_and_provider_scoped_override(self):
+        seen = []
+
+        def command(slot, *args, **kwargs):
+            seen.append((slot, kwargs["model"]))
+            return [slot]
+
+        def run(cmd, **kwargs):
+            kwargs["stdout"].write("unknown model" if cmd[0] == "claude" else "done")
+            return subprocess.CompletedProcess(cmd, 1 if cmd[0] == "claude" else 0)
+
+        with patch.object(config_manager, "config_dir", self.temp_dir), patch.object(runner, "build_command", side_effect=command), patch.object(runner.subprocess, "run", side_effect=run), patch.object(runner, "pick", return_value="codex") as pick, patch.object(runner, "_cool_down") as cool:
+            runner.write_job({"id": "route", "prompt": "test", "tier": "heavy", "model_override": "custom", "agent": "claude", "cwd": str(self.temp_dir), "status": "queued", "created": time.time(), "tried": []})
+            runner.work("route")
+            job = runner.read_job("route")
+            self.assertEqual(seen, [("claude", "custom"), ("claude", None), ("codex", runner.routing.model_for("codex", "heavy"))])
+            self.assertEqual([a["model"] for a in job["attempts"]], ["custom", None])
+            self.assertEqual(job["status"], "done")
+            self.assertEqual(job["tier"], "heavy")
+            self.assertEqual(cool.call_count, 1)
+            self.assertEqual(pick.call_args.kwargs["tier"], "heavy")
+            # The machine's CLI rejected "custom", so the next job goes straight to its default model.
+            seen.clear()
+            runner.write_job({"id": "route2", "prompt": "test", "tier": "heavy", "model_override": "custom", "agent": "claude", "cwd": str(self.temp_dir), "status": "queued", "created": time.time(), "tried": []})
+            runner.work("route2")
+            self.assertEqual(seen[0], ("claude", None))
+            self.assertNotIn(("claude", "custom"), seen)
+
+    def test_wait_any_done_ignores_previously_finished_jobs(self):
+        def job(jid, state):
+            return {"id": jid, "status": state}
+        with patch.object(runner, "read_job", side_effect=[job("old", "done"), job("a", "running"), job("b", "running"), job("old", "done"), job("a", "done"), job("b", "running")]), patch.object(runner.time, "sleep") as sleep:
+            jobs = runner.wait(["old", "a", "b"], 30, any_done=True)
+            self.assertEqual(jobs[2]["status"], "running")
+            sleep.assert_called_once_with(2)
+        with patch.object(runner, "wait", return_value=[]) as wait:
+            self.assertEqual(json.loads(runner.mcp_check([], 10, any_done=True)), [])
+            wait.assert_called_once_with([], 10, any_done=True)
 
     def test_build_command_powershell_ends_with_exit_lastexitcode(self):
         hosts = [{"name": "winbox", "ssh": "user@win", "dir": "C:\\work", "shell": "powershell"}]

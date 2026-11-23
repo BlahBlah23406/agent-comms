@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 
 from agent_comms.config import config_manager
 from agent_comms.fleet import capacity
-from agent_comms.fleet import remote
+from agent_comms.fleet import remote, routing
 
 COMMANDS = {
     "claude": {
@@ -56,6 +56,7 @@ FAILED_SECONDS = 600
 BROKEN_SECONDS = 6 * 3600
 UNREACHABLE_SECONDS = 300
 BUSY_SECONDS = 600
+BAD_MODEL_SECONDS = 24 * 3600
 SSH_FAILED = 255
 BUSY_EXIT = remote.BUSY_EXIT
 PATH_DIRS = "$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
@@ -220,13 +221,13 @@ def _record_run(slot: str):
     _change_usage(change)
 
 
-def _record_minutes(slot: str, seconds: float):
+def _record_minutes(slot: str, seconds: float, tier: Optional[str] = None):
     """How long an attempt actually worked: a 10-second probe and a 20-minute feature are not the same load."""
     def change(usage):
         now = time.time()
         done = [e for e in usage.setdefault("minutes", {}).get(slot, []) if now - e[0] < WINDOW_SECONDS]
         cap = int(config_manager.get("fleet_timeout") or 1800)
-        usage["minutes"][slot] = done + [[now, round(min(max(seconds, 0), cap) / 60, 2)]]
+        usage["minutes"][slot] = done + [[now, round(min(max(seconds, 0), cap) / 60, 2), routing.cost(tier)]]
     _change_usage(change)
 
 
@@ -241,6 +242,18 @@ def _cool_down(slot: str, seconds: int = COOLDOWN_SECONDS, reason: Optional[str]
         else:
             usage.get("reason", {}).pop(slot, None)
     _change_usage(change)
+
+
+def _reject_model(slot: str, model: str):
+    """Remember that a machine's CLI doesn't know a model (an older CLI), so later jobs skip it."""
+    def change(usage):
+        usage.setdefault("bad_models", {}).setdefault(slot, {})[model] = time.time()
+    _change_usage(change)
+
+
+def _rejected_models(slot: str) -> set:
+    now = time.time()
+    return {m for m, t in load_usage().get("bad_models", {}).get(slot, {}).items() if now - t < BAD_MODEL_SECONDS}
 
 
 def broken_reason(output: str) -> Optional[str]:
@@ -265,12 +278,15 @@ def status() -> List[Dict[str, Any]]:
     rows = []
     for slot in available_slots():
         runs = [t for t in usage["runs"].get(slot, []) if now - t < WINDOW_SECONDS]
-        minutes = sum(m for t, m in usage.get("minutes", {}).get(slot, []) if now - t < WINDOW_SECONDS)
+        entries = [e for e in usage.get("minutes", {}).get(slot, []) if now - e[0] < WINDOW_SECONDS]
+        minutes = sum(e[1] for e in entries)
+        load = sum(e[1] * (e[2] if len(e) > 2 else 1.0) for e in entries)
         cool = usage["cooldown"].get(slot, 0)
         row = {
             "agent": slot,
             "runs_last_5h": len(runs),
             "minutes_last_5h": round(minutes, 1),
+            "load_last_5h": round(load, 1),
             "resting_until": time.strftime("%H:%M", time.localtime(cool)) if cool > now else None,
         }
         if cool > now and usage.get("reason", {}).get(slot):
@@ -280,7 +296,7 @@ def status() -> List[Dict[str, Any]]:
 
 
 def pick(exclude: Optional[List[str]] = None, avoid: Optional[set] = None,
-         batch: Optional[Dict[str, int]] = None) -> Optional[str]:
+         batch: Optional[Dict[str, int]] = None, tier: Optional[str] = None) -> Optional[str]:
     """Least-used free slot. Providers in `avoid` (the caller's own) go last; within a batch,
     providers take turns (`batch` counts what each already got)."""
     rows = [r for r in status() if not r["resting_until"] and r["agent"] not in (exclude or [])]
@@ -295,7 +311,7 @@ def pick(exclude: Optional[List[str]] = None, avoid: Optional[set] = None,
     # minutes actually worked (a stand-in for tokens). Each start adds half a minute so a batch spreads
     # out before any of it finishes.
     def load(r):
-        return r.get("minutes_last_5h", 0) + 0.5 * r["runs_last_5h"]
+        return r.get("load_last_5h", r.get("minutes_last_5h", 0)) + 0.5 * r["runs_last_5h"]
     by_provider: Dict[str, float] = {}
     for r in status():
         provider = r["agent"].partition("@")[0]
@@ -303,7 +319,7 @@ def pick(exclude: Optional[List[str]] = None, avoid: Optional[set] = None,
 
     def rank(r):
         provider = r["agent"].partition("@")[0]
-        return (provider in avoid, (batch or {}).get(provider, 0), by_provider[provider], load(r))
+        return (provider in avoid, (batch or {}).get(provider, 0), by_provider[provider] + routing.fit_penalty(provider, tier), load(r))
     return min(rows, key=rank)["agent"]
 
 
@@ -340,7 +356,7 @@ def _same_folder(cwd: str) -> str:
         return "~"
 
 
-def build_command(slot: str, prompt: str, cwd: str, capsule_id: Optional[str] = None, snapshot: bool = False) -> List[str]:
+def build_command(slot: str, prompt: str, cwd: str, capsule_id: Optional[str] = None, snapshot: bool = False, model: Optional[str] = None) -> List[str]:
     agent, _, host_name = slot.partition("@")
     host = _host(host_name) if host_name else {}
     full = (
@@ -349,9 +365,10 @@ def build_command(slot: str, prompt: str, cwd: str, capsule_id: Optional[str] = 
         or agent in host.get("full_agents", [])
     )
     mode = "full" if full else "auto"
-    model = config_manager.get("ollama_model") or "gpt-oss:120b-cloud"
+    ollama_model = model or config_manager.get("ollama_model") or "gpt-oss:120b-cloud"
     timeout = int(config_manager.get("fleet_timeout") or 1800)
-    cmd = [part.format(prompt=prompt, model=model, timeout=timeout) for part in COMMANDS[agent][mode]]
+    cmd = [part.format(prompt=prompt, model=ollama_model, timeout=timeout) for part in COMMANDS[agent][mode]]
+    cmd[1:1] = routing.model_args(agent, model)
     if not host_name:
         return [_which(cmd[0]) or cmd[0], *cmd[1:]]
     spec = remote.encode({
@@ -372,7 +389,7 @@ def build_command(slot: str, prompt: str, cwd: str, capsule_id: Optional[str] = 
 
 
 def submit(
-    prompts: List[str],
+    prompts: List[Any],
     cwd: Optional[str] = None,
     agent: Optional[str] = None,
     caller: Optional[str] = None,
@@ -391,13 +408,19 @@ def submit(
             # Asking for your own provider would spend the subscription we are trying to spare.
             note = f"'{agent}' is your own provider, so other providers go first; it is still used if they fail."
             agent = None
-    for prompt in prompts:
-        slot = agent or pick(avoid=used, batch=batch)
+    for item in prompts:
+        task = item if isinstance(item, dict) else {"task": item}
+        prompt = task["task"]
+        tier = routing.tier_of(task.get("tier"), prompt)
+        slot = agent or pick(avoid=used, batch=batch, tier=tier)
         if not slot:
             raise RuntimeError("No agent CLIs are available right now (none installed, or all resting).")
         job = {
             "id": uuid.uuid4().hex[:8],
             "prompt": prompt,
+            "tier": tier,
+            "model_override": task.get("model"),
+            "model_provider": slot.partition("@")[0],
             "agent": slot,
             "cwd": cwd,
             "status": "queued",
@@ -552,11 +575,23 @@ def work(job_id: str):
     slot = job["agent"]
 
     job.setdefault("attempts", [])
-    while slot and slot not in job["tried"]:
+    job.setdefault("tier", routing.tier_of(None, job["prompt"]))
+    job.setdefault("model_provider", slot.partition("@")[0])
+    default_retry = False
+    while slot and (slot not in job["tried"] or default_retry):
+        provider = slot.partition("@")[0]
+        model = None if default_retry else (
+            job.get("model_override") if job.get("model_override") and provider == job["model_provider"]
+            else routing.model_for(provider, job["tier"])
+        )
+        if model and model in _rejected_models(slot):
+            model = None
+        job["model"] = model
         job.update(agent=slot, status="running", started=time.time(), pid=os.getpid())
         # A remote machine fills in its own throwaway folder.
         prompt = template if "@" in slot else template.replace(FOLDER_TOKEN, job["cwd"])
-        job["tried"].append(slot)
+        if slot not in job["tried"]:
+            job["tried"].append(slot)
         write_job(job)
         capsule_id = None
         snap = None
@@ -571,7 +606,7 @@ def work(job_id: str):
         try:
             with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:
                 code = subprocess.run(
-                    build_command(slot, prompt, job["cwd"], capsule_id, snapshot=bool(snap)),
+                    build_command(slot, prompt, job["cwd"], capsule_id, snapshot=bool(snap), model=model),
                     cwd=job["cwd"],
                     stdout=out,
                     stderr=subprocess.STDOUT,
@@ -588,13 +623,14 @@ def work(job_id: str):
         except Exception as e:
             output, code = str(e), -1
 
-        _record_minutes(slot, time.time() - job["started"])
+        _record_minutes(slot, time.time() - job["started"], job["tier"])
         if "@" in slot and output.startswith("BUSY:"):
             code = BUSY_EXIT
         limited = bool(HELPER_LIMIT.search(output[-1500:]))
         broken = broken_reason(output[-6000:])
         if TIMED_OUT.search(output[-1500:]) and code == 0:
             code = 1
+        rejected = routing.model_rejected(output)
         accepted = not limited and not broken and code in (0, -1)
         if "@" in slot:
             # Only the attempt we keep may change the project; the next agent redoes a failed one.
@@ -604,7 +640,14 @@ def work(job_id: str):
             break
         if broken and code == 0:
             job["exit_code"] = code = 1
-        job["attempts"].append({"agent": slot, "exit_code": code, "error": output[-400:]})
+        job["attempts"].append({"agent": slot, "model": model, "exit_code": code, "error": output[-400:]})
+        if rejected and model is not None and not default_retry:
+            _reject_model(slot, model)
+            default_retry = True
+            _record_run(slot)
+            write_job(job)
+            continue
+        default_retry = False
         host = slot.partition("@")[2]
         if host and code in (BUSY_EXIT, SSH_FAILED):
             # The machine, not the agent, is the problem: rest the whole machine briefly.
@@ -618,7 +661,7 @@ def work(job_id: str):
         else:
             _cool_down(slot, COOLDOWN_SECONDS if limited else FAILED_SECONDS)
         write_job(job)
-        slot = pick(exclude=job["tried"], avoid={job.get("caller")})
+        slot = pick(exclude=job["tried"], avoid={job.get("caller")}, tier=job["tier"])
         if slot:
             _record_run(slot)
 
@@ -630,11 +673,15 @@ def work(job_id: str):
     write_job(job)
 
 
-def wait(job_ids: List[str], timeout: float = 1800) -> List[Dict[str, Any]]:
+def wait(job_ids: List[str], timeout: float = 1800, any_done: bool = False) -> List[Dict[str, Any]]:
     end = time.time() + min(timeout, 900)
+    pending = None
     while True:
         jobs = [read_job(j) for j in job_ids]
-        if all(j and j["status"] in ("done", "failed") for j in jobs) or time.time() > end:
+        finished = {j["id"] for j in jobs if j and j["status"] in ("done", "failed")}
+        if pending is None:
+            pending = {jid for jid, j in zip(job_ids, jobs) if j and j["status"] in ("queued", "running")}
+        if (any_done and bool(pending & finished)) or all(j and j["status"] in ("done", "failed") for j in jobs) or time.time() > end:
             return jobs
         time.sleep(2)
 
@@ -645,23 +692,23 @@ def mcp_run(arguments: Dict[str, Any], folder: str, client_name: str = "") -> st
         jobs = submit(arguments["tasks"], cwd=folder, agent=arguments.get("agent"), caller=detect_caller(client_name))
     except Exception as e:
         return json.dumps({"error": str(e), "what_to_do": "Tell the user no helper could take the work, then do it yourself."})
-    rows = [{"job_id": j["id"], "agent": j["agent"], "task": j["prompt"][:200]} for j in jobs]
+    rows = [{"job_id": j["id"], "agent": j["agent"], "task": j["prompt"][:200],
+             "tier": j["tier"], "model": j.get("model_override") or routing.model_for(j["agent"].partition("@")[0], j["tier"])} for j in jobs]
     notes = sorted({j["note"] for j in jobs if j.get("note")})
     return json.dumps({
         "jobs": rows,
         "notes": notes,
-        "next": "While they work, do only coordination (no part a helper already has). Then call check_jobs with these job_ids (wait_seconds up to 600). "
-                "If a job failed, read its attempts and tell the user why before doing that part yourself.",
+        "next": "Don't sit idle: keep at least one part (one no helper has) and do it now. Call check_jobs with any_done=true (wait_seconds up to 600) to review each result as it lands; only block-wait when you have nothing left to do. If a job failed, read its attempts and tell the user why before doing that part yourself.",
     }, indent=2)
 
 
-def mcp_check(job_ids: List[str], wait_seconds: float = 0) -> str:
-    jobs = wait(job_ids, wait_seconds or 0)
+def mcp_check(job_ids: List[str], wait_seconds: float = 0, any_done: bool = False) -> str:
+    jobs = wait(job_ids, wait_seconds or 0, any_done=any_done)
     return json.dumps([
         {
             "id": j["id"], "agent": j["agent"], "status": j["status"], "exit_code": j.get("exit_code"),
             "attempts": [f"{a['agent']} exit {a['exit_code']}: {a['error'].strip()[-200:]}" for a in j.get("attempts", [])],
-            "output": j.get("output"),
+            "output": j.get("output"), "tier": j.get("tier"), "model": j.get("model"),
         } if j else None
         for j in jobs
     ], indent=2)

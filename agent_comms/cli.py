@@ -1026,7 +1026,9 @@ def handle_resume(args):
 
 
 def _print_job(job):
-    print(f"[{job['id']}] {job['status']:<8} {job['agent']:<16} {job['prompt'][:60]}")
+    tier_model = "/".join(x for x in (job.get("tier"), job.get("model")) if x)
+    extra = f" [{tier_model}]" if tier_model else ""
+    print(f"[{job['id']}] {job['status']:<8} {job['agent']:<16}{extra} {job['prompt'][:60]}")
 
 
 def handle_run(args):
@@ -1036,15 +1038,39 @@ def handle_run(args):
         print("You are inside Codex's sandbox, where helpers can't reach the network. "
               "Use the run_on_agents tool instead, or run this command with sandbox approval.")
         sys.exit(1)
-    jobs = runner.submit(args.prompts, cwd=args.dir, agent=args.agent, caller=runner.detect_caller())
+    tier = getattr(args, "tier", None)
+    model = getattr(args, "model", None)
+    if tier or model:
+        tasks = [{"task": p, "tier": tier, "model": model} for p in args.prompts]
+    else:
+        tasks = args.prompts
+    jobs = runner.submit(tasks, cwd=args.dir, agent=args.agent, caller=runner.detect_caller())
     for job in jobs:
         _print_job(job)
     if args.wait:
         for job in runner.wait([j["id"] for j in jobs]):
-            print(f"\n===== {job['id']} ({job['agent']}, {job['status']}) =====")
+            tier_model = "/".join(x for x in (job.get("tier"), job.get("model")) if x)
+            extra = f", {tier_model}" if tier_model else ""
+            print(f"\n===== {job['id']} ({job['agent']}{extra}, {job['status']}) =====")
             print(job.get("output", ""))
     else:
         print("\nSee results with: agent-comms jobs <id>")
+
+
+def handle_models(args):
+    from agent_comms.fleet import routing
+    print(f"{'PROVIDER':<12} " + " ".join(f"{t.upper():<26}" for t in routing.TIERS))
+    print("-" * (12 + 27 * len(routing.TIERS)))
+    for provider in routing.DEFAULT_MODELS:
+        cells = [routing.model_for(provider, t) or "(CLI default)" for t in routing.TIERS]
+        print(f"{provider:<12} " + " ".join(f"{c:<26}" for c in cells))
+    weights = ", ".join(f"{t}={routing.cost(t)}" for t in routing.TIERS)
+    print(f"\nTier cost weights: {weights}")
+
+
+def handle_models_classify(args):
+    from agent_comms.fleet import routing
+    print(routing.classify(args.text))
 
 
 def handle_jobs(args):
@@ -1382,9 +1408,18 @@ def main():
     run_p = subparsers.add_parser("run", help="Hand tasks to other agent CLIs in the background")
     run_p.add_argument("prompts", nargs="+", help="One task per argument")
     run_p.add_argument("--agent", help="Try this agent first, e.g. codex or claude@my-server")
+    run_p.add_argument("--tier", choices=["light", "standard", "heavy"], help="Routing tier for these tasks (light, standard, heavy)")
+    run_p.add_argument("--model", help="Explicit model override for these tasks")
     run_p.add_argument("--dir", help="Project folder")
     run_p.add_argument("--wait", action="store_true", help="Wait and print the results")
     run_p.set_defaults(func=handle_run)
+
+    models_p = subparsers.add_parser("models", help="Show per-tier routing models and cost weights, or classify task text")
+    models_p.set_defaults(func=handle_models)
+    models_subs = models_p.add_subparsers(dest="subcommand")
+    models_cls = models_subs.add_parser("classify", help="Guess the routing tier (light, standard, heavy) for task text")
+    models_cls.add_argument("text", help="Task text to classify")
+    models_cls.set_defaults(func=handle_models_classify)
 
     jobs_p = subparsers.add_parser("jobs", help="List background jobs or show one")
     jobs_p.add_argument("id", nargs="?", help="Job ID")
