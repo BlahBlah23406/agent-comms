@@ -271,6 +271,14 @@ class AgentCommsMCPServer:
                 },
             },
             {
+                "name": "retry_job",
+                "description": "Reruns a helper job whose result was wrong or weak, one tier (stronger model) up by default and on a different provider, with your feedback. Use it instead of redoing the part yourself.",
+                "inputSchema": {"type": "object", "properties": {
+                    "job_id": {"type": "string"}, "feedback": {"type": "string"},
+                    "tier": {"type": "string", "enum": ["light", "standard", "heavy"]}},
+                    "required": ["job_id"]},
+            },
+            {
                 "name": "check_jobs",
                 "description": "Shows the status and output of helper jobs. Set wait_seconds to wait for them to finish. Set any_done=true to return as soon as one job finishes so you can review it while the rest run.",
                 "inputSchema": {
@@ -531,6 +539,9 @@ class AgentCommsMCPServer:
             runner = _fleet()
             folder = arguments.get("folder") or str(self.workspace_path)
             return await asyncio.to_thread(runner.mcp_run, arguments, str(Path(folder).expanduser()), self.client_name)
+
+        elif name == "retry_job":
+            return await asyncio.to_thread(_fleet().mcp_retry, arguments)
 
         elif name == "check_jobs":
             runner = _fleet()

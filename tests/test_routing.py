@@ -8,6 +8,10 @@ class TestRouting(unittest.TestCase):
     def test_classify_light(self):
         self.assertEqual(routing.classify("Summarize the README and fix a typo in docstring"), "light")
         self.assertEqual(routing.classify("Look up the version and update changelog docs"), "light")
+        self.assertEqual(routing.classify("Summarize the README"), "light")
+        self.assertEqual(routing.classify("List the files in agent_comms/fleet"), "light")
+        self.assertEqual(routing.classify("Fix the typo in README.md"), "light")
+        self.assertEqual(routing.classify("Reply with OK. Do not edit files."), "light")
 
     def test_classify_heavy_multi_signal(self):
         self.assertEqual(
@@ -18,11 +22,22 @@ class TestRouting(unittest.TestCase):
             routing.classify("Find the root cause of the deadlock and refactor concurrency"),
             "heavy",
         )
+        self.assertEqual(
+            routing.classify("Redesign the scheduler to fix a race condition affecting production data loss"),
+            "heavy",
+        )
 
     def test_classify_standard(self):
         self.assertEqual(
             routing.classify("Add a --tier flag to the run subcommand in cli.py and update tests"),
             "standard",
+        )
+        self.assertEqual(routing.classify("Fix the off-by-one bug in runner.py"), "standard")
+        self.assertEqual(routing.classify("Add a --json option to the jobs command"), "standard")
+        self.assertEqual(routing.classify("Rename variable x to count in cli.py"), "standard")
+        self.assertIn(
+            routing.classify("Search for usages of pick() and then refactor it"),
+            ("standard", "heavy"),
         )
 
     def test_classify_very_long_is_heavy(self):
@@ -90,6 +105,17 @@ class TestRouting(unittest.TestCase):
                 "and added tests for the fallback path."
             )
         )
+
+    def test_tokens_used(self):
+        self.assertEqual(routing.tokens_used("codex", "Done.\ntokens used\n30,733\n"), 30733)
+        self.assertEqual(routing.tokens_used("codex", "tokens used: 30733"), 30733)
+        self.assertEqual(routing.tokens_used("codex", "tokens used\n30.7k"), 30700)
+        self.assertEqual(
+            routing.tokens_used("codex", "tokens used: 1,000\nlater output\ntokens used\n42,500\n"),
+            42500,
+        )
+        self.assertIsNone(routing.tokens_used("claude", "All done, task completed."))
+        self.assertIsNone(routing.tokens_used("agy", ""))
 
 
 if __name__ == "__main__":

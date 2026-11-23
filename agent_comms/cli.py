@@ -1075,6 +1075,9 @@ def handle_models_classify(args):
 
 def handle_jobs(args):
     from agent_comms.fleet import runner
+    if args.retry:
+        _print_job(runner.retry(args.retry, args.feedback, args.tier))
+        return
     if args.work:
         runner.work(args.work)
         return
@@ -1423,6 +1426,9 @@ def main():
 
     jobs_p = subparsers.add_parser("jobs", help="List background jobs or show one")
     jobs_p.add_argument("id", nargs="?", help="Job ID")
+    jobs_p.add_argument("--retry", metavar="ID", help="Rerun a helper job")
+    jobs_p.add_argument("--feedback", default="", help="Reviewer feedback for the retry")
+    jobs_p.add_argument("--tier", choices=("light", "standard", "heavy"), help="Model tier for the retry")
     jobs_p.add_argument("--work", help=argparse.SUPPRESS)
     jobs_p.set_defaults(func=handle_jobs)
 

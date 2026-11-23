@@ -1002,6 +1002,40 @@ class TestFleet(unittest.TestCase):
             self.assertEqual(seen[0], ("claude", None))
             self.assertNotIn(("claude", "custom"), seen)
 
+    def test_attempt_escalation_and_review_hint(self):
+        cases = [("light", "task failed", "standard"),
+                 ("light", "You've hit your session limit", "light"),
+                 ("heavy", "task failed", "heavy")]
+        for tier, error, expected in cases:
+            def run(cmd, **kwargs):
+                failed = cmd[0] == "claude"
+                kwargs["stdout"].write(error if failed else "done")
+                return subprocess.CompletedProcess(cmd, int(failed))
+
+            with self.subTest(tier=tier, error=error), patch.object(config_manager, "config_dir", self.temp_dir), patch.object(runner, "build_command", side_effect=lambda slot, *args, **kw: [slot]) as build, patch.object(runner.subprocess, "run", side_effect=run), patch.object(runner, "pick", return_value="codex"), patch.object(runner, "_cool_down"):
+                runner.write_job({"id": "test", "prompt": "test", "tier": tier, "agent": "claude",
+                                  "cwd": str(self.temp_dir), "status": "queued", "tried": []})
+                runner.work("test")
+                job = runner.read_job("test")
+                self.assertEqual(job["tier"], expected)
+                self.assertEqual(bool(job.get("escalated")), expected != tier)
+                self.assertEqual(build.call_args.kwargs["model"], runner.routing.model_for("codex", expected))
+                row = json.loads(runner.mcp_check(["test"]))[0]
+                self.assertEqual(row["status"], "done")
+                self.assertEqual("hint" in row, expected != "heavy")
+
+    def test_review_retry(self):
+        with patch.object(config_manager, "config_dir", self.temp_dir), patch.object(runner, "pick", return_value="agy") as pick, patch.object(runner.subprocess, "Popen"):
+            runner.write_job({"id": "old", "prompt": "original", "tier": "light", "agent": "claude@box",
+                              "caller": "codex", "cwd": str(self.temp_dir), "status": "done",
+                              "output": "discard" + "x" * 1500})
+            for tier, expected in [(None, "standard"), ("heavy", "heavy")]:
+                job = runner.retry("old", "fix it", tier)
+                self.assertEqual(job["prompt"], "original\n\nA previous attempt at this task was not good enough. Reviewer feedback: fix it\nEnd of its output:\n" + "x" * 1500)
+                self.assertEqual(job["tier"], expected)
+                self.assertEqual(runner.read_job(job["id"])["retry_of"], "old")
+                self.assertEqual(pick.call_args.kwargs["avoid"], {"codex", "claude"})
+
     def test_wait_any_done_ignores_previously_finished_jobs(self):
         def job(jid, state):
             return {"id": jid, "status": state}

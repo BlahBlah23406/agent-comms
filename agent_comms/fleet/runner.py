@@ -393,13 +393,16 @@ def submit(
     cwd: Optional[str] = None,
     agent: Optional[str] = None,
     caller: Optional[str] = None,
+    avoid: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     """Starts one background job per prompt, each on a different provider when possible."""
     if os.environ.get(HELPER_ENV):
         raise RuntimeError("This is already a helper job; do the task yourself instead of handing it on.")
     cwd = str(Path(cwd or Path.cwd()).resolve())
     jobs = []
-    used = {caller} if caller else set()
+    used = set(avoid or ())
+    if caller:
+        used.add(caller)
     batch: Dict[str, int] = {}
     note = None
     if agent and caller and agent.partition("@")[0] == caller:
@@ -429,6 +432,8 @@ def submit(
             "caller": caller,
             "attempts": [],
         }
+        if task.get("retry_of"):
+            job["retry_of"] = task["retry_of"]
         if note:
             job["note"] = note
         batch[slot.partition("@")[0]] = batch.get(slot.partition("@")[0], 0) + 1
@@ -445,6 +450,31 @@ def submit(
         )
         jobs.append(job)
     return jobs
+
+
+def _next_tier(tier: str) -> str:
+    index = routing.TIERS.index(tier)
+    return routing.TIERS[min(index + 1, len(routing.TIERS) - 1)]
+
+
+def retry(job_id: str, feedback: str = "", tier: Optional[str] = None) -> Dict[str, Any]:
+    old = read_job(job_id)
+    if not old:
+        raise ValueError(f"No job '{job_id}'.")
+    prompt = old["prompt"]
+    if tier not in routing.TIERS:
+        tier = _next_tier(routing.tier_of(old.get("tier"), prompt))
+    prompt += (f"\n\nA previous attempt at this task was not good enough. Reviewer feedback: {feedback}"
+               f"\nEnd of its output:\n{(old.get('output') or '')[-1500:]}")
+    return submit([{"task": prompt, "tier": tier, "retry_of": job_id}], cwd=old["cwd"],
+                  caller=old.get("caller"), avoid={old["agent"].partition("@")[0]})[0]
+
+
+def mcp_retry(arguments: Dict[str, Any]) -> str:
+    job = retry(arguments["job_id"], arguments.get("feedback", ""), arguments.get("tier"))
+    return json.dumps({"job_id": job["id"], "agent": job["agent"], "tier": job["tier"],
+                       "model": routing.model_for(job["agent"].partition("@")[0], job["tier"]),
+                       "next": "Call check_jobs to review the result."})
 
 
 def write_job(job: Dict[str, Any]):
@@ -661,7 +691,13 @@ def work(job_id: str):
         else:
             _cool_down(slot, COOLDOWN_SECONDS if limited else FAILED_SECONDS)
         write_job(job)
-        slot = pick(exclude=job["tried"], avoid={job.get("caller")}, tier=job["tier"])
+        tier = job["tier"]
+        if not (limited or broken or rejected or code in (BUSY_EXIT, SSH_FAILED)):
+            tier = _next_tier(tier)
+        slot = pick(exclude=job["tried"], avoid={job.get("caller")}, tier=tier)
+        if slot and tier != job["tier"]:
+            job.setdefault("escalated", []).append({"from": job["tier"], "to": tier, "reason": f"exit {code}"})
+            job.update(tier=tier, model_override=None)
         if slot:
             _record_run(slot)
 
@@ -709,6 +745,8 @@ def mcp_check(job_ids: List[str], wait_seconds: float = 0, any_done: bool = Fals
             "id": j["id"], "agent": j["agent"], "status": j["status"], "exit_code": j.get("exit_code"),
             "attempts": [f"{a['agent']} exit {a['exit_code']}: {a['error'].strip()[-200:]}" for a in j.get("attempts", [])],
             "output": j.get("output"), "tier": j.get("tier"), "model": j.get("model"),
+            **({"hint": "If this result is not good enough, call retry_job with feedback (reruns one tier up)."}
+               if j["status"] in ("done", "failed") and j.get("tier") != "heavy" else {}),
         } if j else None
         for j in jobs
     ], indent=2)

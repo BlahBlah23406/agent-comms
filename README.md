@@ -69,6 +69,8 @@ For big tasks, helpers do most (70–80%) of the work, **and the coordinator wor
 
 Each helper task gets a routing tier — `light`, `standard`, or `heavy` — guessed automatically from the task text (or set explicitly via `--tier` / `--model` on the CLI, or `{task, tier, model}` items in `run_on_agents`). Each provider runs its own model for that tier so quick lookups, docs, and small edits use cheap, fast models while architecture and hard debugging get top models. Work is counted in minutes weighted by tier cost (`light=0.25`, `standard=0.6`, `heavy=1.0`). If a CLI rejects a configured model (unknown or unavailable on that account), the runner automatically falls back to that CLI's own default model.
 
+**Quality is never traded for cost.** The guess is cautious: `light` only for clearly read-only or docs-only work; anything that changes code is at least `standard`. If a helper fails, its next attempt runs one tier up. If a result comes back wrong or weak, the coordinator calls `retry_job` with feedback (CLI: `agent-comms jobs --retry ID --feedback "..."`), which reruns it one tier up on a different provider. A model a machine's CLI rejects is skipped on that machine for 24 hours.
+
 | Provider | `light` (0.25x) | `standard` (0.6x) | `heavy` (1.0x) |
 | :--- | :--- | :--- | :--- |
 | **claude** | `haiku` | `sonnet` | `opus` |
