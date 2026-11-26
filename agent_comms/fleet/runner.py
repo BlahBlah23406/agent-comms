@@ -825,7 +825,7 @@ def mcp_run(arguments: Dict[str, Any], folder: str, client_name: str = "") -> st
 
 def mcp_check(job_ids: List[str], wait_seconds: float = 0, any_done: bool = False,
               client_name: str = "", stop: Optional[threading.Event] = None) -> str:
-    caller = detect_caller(client_name) or ""
+    caller = (detect_caller(client_name) or "") if client_name else ""
     limit = CHECK_WAIT_MAX.get(caller, CHECK_WAIT_DEFAULT)
     jobs = wait(job_ids, min(wait_seconds or 0, limit), any_done=any_done, stop=stop)
     rows = [
