@@ -49,9 +49,13 @@ class ConfigManager:
 
     def __init__(self, config_path: Optional[Path] = None):
         self.config_dir = (config_path or (Path.home() / ".agent-comms")).resolve()
-        self.config_file = self.config_dir / "config.json"
         self._data: Dict[str, Any] = {}
         self.load()
+
+    @property
+    def config_file(self) -> Path:
+        # Follows config_dir, so a test that points config_dir at a temp folder never writes the real file.
+        return self.config_dir / "config.json"
 
     def load(self) -> Dict[str, Any]:
         """Loads configuration from file or initializes with defaults."""

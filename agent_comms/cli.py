@@ -1131,7 +1131,8 @@ def handle_agents(args):
         rest = f"  resting until {r['resting_until']}" if r["resting_until"] else ""
         if r.get("why"):
             rest += f" ({r['why']})"
-        print(f"{r['agent']:<20} {r['runs_last_5h']} runs, {r.get('minutes_last_5h', 0)} min worked in the last 5 hours{rest}")
+        weight = f"  weight {r['weight']:g}" if "weight" in r else ""
+        print(f"{r['agent']:<20} {r['runs_last_5h']} runs, {r.get('minutes_last_5h', 0)} min worked in the last 5 hours{weight}{rest}")
 
 
 def handle_instructions(args):
@@ -1156,6 +1157,74 @@ def handle_fleet_remove_host(args):
     from agent_comms.config import config_manager
     config_manager.set("fleet_hosts", [h for h in config_manager.get("fleet_hosts") or [] if h["name"] != args.name])
     print(f"[+] Removed host '{args.name}'.")
+
+
+def _fleet_host_for_edit(hosts, name):
+    for host in hosts:
+        if host["name"] == name:
+            return host
+    raise SystemExit(f"Unknown host '{name}'. Add it with agent-comms fleet add-host.")
+
+
+def handle_fleet_weight(args):
+    import math
+    from agent_comms.config import config_manager
+
+    if not math.isfinite(args.weight) or args.weight < 0:
+        raise SystemExit("Weight must be a finite number greater than or equal to zero.")
+    if args.remote == (args.name is not None):
+        raise SystemExit("Specify a machine name or --remote.")
+    if args.remote:
+        config_manager.set("fleet_remote_weight", args.weight)
+    elif args.name == "local":
+        config_manager.set("fleet_local_weight", args.weight)
+    else:
+        hosts = config_manager.get("fleet_hosts") or []
+        _fleet_host_for_edit(hosts, args.name)["weight"] = args.weight
+        config_manager.set("fleet_hosts", hosts)
+
+
+def handle_fleet_model(args):
+    from agent_comms.config import config_manager
+    from agent_comms.fleet import routing
+
+    if args.tier not in routing.TIERS:
+        raise SystemExit(f"Tier must be one of {', '.join(routing.TIERS)}.")
+    if args.host is not None:
+        hosts = config_manager.get("fleet_hosts") or []
+        host = _fleet_host_for_edit(hosts, args.host)
+        models = host.get("models") or {}
+    else:
+        models = config_manager.get("fleet_models") or {}
+    tiers = models.get(args.agent) or {}
+    if args.model == "-":
+        tiers.pop(args.tier, None)
+    else:
+        tiers[args.tier] = args.model
+    if tiers:
+        models[args.agent] = tiers
+    else:
+        models.pop(args.agent, None)
+    if args.host is not None:
+        host["models"] = models
+        config_manager.set("fleet_hosts", hosts)
+    else:
+        config_manager.set("fleet_models", models)
+
+
+def handle_fleet_show(args):
+    from agent_comms.config import config_manager
+    from agent_comms.fleet import routing, runner
+
+    weights = runner.machine_weights()
+    machines = [("", config_manager.get("fleet_agents") or runner.DEFAULT_AGENTS)]
+    machines.extend((host["name"], host.get("agents", [])) for host in config_manager.get("fleet_hosts") or [])
+    for name, agents in machines:
+        print(f"{name or 'local'} (weight {weights[name]:g})")
+        for agent in agents:
+            models = [f"{tier}={routing.model_for(agent, tier, name or None) or '(CLI default)'}"
+                      for tier in routing.TIERS]
+            print(f"  {agent}  {'  '.join(models)}")
 
 
 def main():
@@ -1456,7 +1525,7 @@ def main():
     instr_p = subparsers.add_parser("instructions", help="Print the text to paste into chat apps (Claude, Gemini, ChatGPT)")
     instr_p.set_defaults(func=handle_instructions)
 
-    fleet_parser = subparsers.add_parser("fleet", help="Add or remove SSH machines that can run agents")
+    fleet_parser = subparsers.add_parser("fleet", help="Manage and tune machines that can run agents")
     fleet_subs = fleet_parser.add_subparsers(dest="subcommand")
     fh_add = fleet_subs.add_parser("add-host", help="Add a machine reachable over SSH")
     fh_add.add_argument("name", help="Short name, e.g. my-server")
@@ -1468,6 +1537,18 @@ def main():
     fh_rm = fleet_subs.add_parser("remove-host", help="Remove a machine")
     fh_rm.add_argument("name")
     fh_rm.set_defaults(func=handle_fleet_remove_host)
+    fh_weight = fleet_subs.add_parser("weight", help="Set a machine weight or the default remote weight")
+    fh_weight.add_argument("name", nargs="?", help="Host name or local")
+    fh_weight.add_argument("--remote", action="store_true", help="Set the default remote weight")
+    fh_weight.add_argument("weight", type=float)
+    fh_weight.set_defaults(func=handle_fleet_weight)
+    fh_model = fleet_subs.add_parser("model", help="Set a model for an agent and tier")
+    fh_model.add_argument("agent")
+    fh_model.add_argument("tier")
+    fh_model.add_argument("model", help="Model name, an empty string for the CLI default, or - to remove")
+    fh_model.add_argument("--host", help="Apply the override to this host")
+    fh_model.set_defaults(func=handle_fleet_model)
+    fleet_subs.add_parser("show", help="Show machine weights and effective models").set_defaults(func=handle_fleet_show)
 
     # --- MCP Subcommand ---
     mcp_p = subparsers.add_parser("mcp", help="Run Model Context Protocol stdio server")

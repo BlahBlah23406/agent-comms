@@ -321,6 +321,7 @@ def available_slots() -> List[str]:
 
 def status() -> List[Dict[str, Any]]:
     usage = load_usage()
+    weights = machine_weights()
     now = time.time()
     rows = []
     for slot in available_slots():
@@ -338,15 +339,32 @@ def status() -> List[Dict[str, Any]]:
         }
         if cool > now and usage.get("reason", {}).get(slot):
             row["why"] = usage["reason"][slot]
+        weight = weights.get(slot.partition("@")[2], 1.0)
+        if weight != 1.0:
+            row["weight"] = weight
         rows.append(row)
     return rows
+
+
+def machine_weights() -> Dict[str, float]:
+    """Usage weights keyed by host name, with an empty name for this machine."""
+    local = config_manager.get("fleet_local_weight")
+    remote = config_manager.get("fleet_remote_weight")
+    weights = {"": float(local if local is not None else 1.0)}
+    for host in config_manager.get("fleet_hosts") or []:
+        weights[host["name"]] = float(host.get("weight", remote if remote is not None else 0.7))
+    return weights
 
 
 def pick(exclude: Optional[List[str]] = None, avoid: Optional[set] = None,
          batch: Optional[Dict[str, int]] = None, tier: Optional[str] = None) -> Optional[str]:
     """Least-used free slot. Providers in `avoid` (the caller's own) go last; within a batch,
     providers take turns (`batch` counts what each already got)."""
-    rows = [r for r in status() if not r["resting_until"] and r["agent"] not in (exclude or [])]
+    def weight(r):
+        return r.get("weight", 1.0)
+
+    all_rows = status()
+    rows = [r for r in all_rows if not r["resting_until"] and r["agent"] not in (exclude or []) and weight(r) > 0]
     full = _full_hosts()
     rows = [r for r in rows if r["agent"].partition("@")[2] not in full]
     if any("@" not in r["agent"] for r in rows) and capacity.check()["busy"]:
@@ -360,13 +378,14 @@ def pick(exclude: Optional[List[str]] = None, avoid: Optional[set] = None,
     def load(r):
         return r.get("load_last_5h", r.get("minutes_last_5h", 0)) + 0.5 * r["runs_last_5h"]
     by_provider: Dict[str, float] = {}
-    for r in status():
+    for r in all_rows:
         provider = r["agent"].partition("@")[0]
         by_provider[provider] = by_provider.get(provider, 0) + load(r)
 
     def rank(r):
         provider = r["agent"].partition("@")[0]
-        return (provider in avoid, (batch or {}).get(provider, 0), by_provider[provider] + routing.fit_penalty(provider, tier), load(r))
+        return (provider in avoid, (batch or {}).get(provider, 0),
+                by_provider[provider] + routing.fit_penalty(provider, tier), (load(r) + 1) / weight(r))
     return min(rows, key=rank)["agent"]
 
 
@@ -662,7 +681,7 @@ def work(job_id: str):
         provider = slot.partition("@")[0]
         model = None if default_retry else (
             job.get("model_override") if job.get("model_override") and provider == job["model_provider"]
-            else routing.model_for(provider, job["tier"])
+            else routing.model_for(provider, job["tier"], slot.partition("@")[2] or None)
         )
         if model and model in _rejected_models(slot):
             model = None

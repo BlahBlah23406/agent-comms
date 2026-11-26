@@ -90,9 +90,14 @@ def tier_of(tier: Optional[str], task: str) -> str:
     return tier if tier in TIERS else classify(task)
 
 
-def model_for(agent: str, tier: str) -> Optional[str]:
+def model_for(agent: str, tier: str, host: Optional[str] = None) -> Optional[str]:
     """The model `agent` (provider name, no @host) should run for `tier`, or None for its default."""
     models = {**DEFAULT_MODELS.get(agent, {}), **((config_manager.get("fleet_models") or {}).get(agent) or {})}
+    if host:
+        for machine in config_manager.get("fleet_hosts") or []:
+            if machine["name"] == host:
+                models.update((machine.get("models") or {}).get(agent) or {})
+                break
     return models.get(tier) or None
 
 
