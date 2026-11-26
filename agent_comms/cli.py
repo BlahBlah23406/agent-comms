@@ -1075,6 +1075,15 @@ def handle_models_classify(args):
 
 def handle_jobs(args):
     from agent_comms.fleet import runner
+    if args.cancel:
+        job = runner.cancel(args.cancel)
+        if "error" in job:
+            print(job["error"])
+        else:
+            _print_job(job)
+            if job.get("note"):
+                print(job["note"])
+        return
     if args.retry:
         _print_job(runner.retry(args.retry, args.feedback, args.tier))
         return
@@ -1424,8 +1433,9 @@ def main():
     models_cls.add_argument("text", help="Task text to classify")
     models_cls.set_defaults(func=handle_models_classify)
 
-    jobs_p = subparsers.add_parser("jobs", help="List background jobs or show one")
+    jobs_p = subparsers.add_parser("jobs", help="List, show, or cancel background jobs")
     jobs_p.add_argument("id", nargs="?", help="Job ID")
+    jobs_p.add_argument("--cancel", metavar="ID", help="Cancel a helper job")
     jobs_p.add_argument("--retry", metavar="ID", help="Rerun a helper job")
     jobs_p.add_argument("--feedback", default="", help="Reviewer feedback for the retry")
     jobs_p.add_argument("--tier", choices=("light", "standard", "heavy"), help="Model tier for the retry")

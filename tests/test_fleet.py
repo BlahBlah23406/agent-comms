@@ -1045,7 +1045,7 @@ class TestFleet(unittest.TestCase):
             sleep.assert_called_once_with(2)
         with patch.object(runner, "wait", return_value=[]) as wait:
             self.assertEqual(json.loads(runner.mcp_check([], 10, any_done=True)), [])
-            wait.assert_called_once_with([], 10, any_done=True)
+            wait.assert_called_once_with([], 10, any_done=True, stop=None)
 
     def test_build_command_powershell_ends_with_exit_lastexitcode(self):
         hosts = [{"name": "winbox", "ssh": "user@win", "dir": "C:\\work", "shell": "powershell"}]
@@ -1055,6 +1055,164 @@ class TestFleet(unittest.TestCase):
         ):
             cmd = runner.build_command("claude@winbox", "run tests", "/tmp")
             self.assertTrue(cmd[-1].endswith("; exit $LASTEXITCODE"))
+
+
+    def test_broken_reason_recognizes_cli_auth_errors(self):
+        local = "it isn't logged in on this machine (run that CLI once in a terminal to log in)"
+        ssh = "it isn't logged in for SSH there (ssh in once and run that CLI to log in)"
+        errors = (
+            "Failed to authenticate: OAuth session expired and could not be refreshed",
+            "OAuth session expired",
+            "Not logged in",
+            "Invalid API key",
+            "authentication failed or timed out",
+            "authentication timed out",
+            "Waiting for authentication (timeout",
+            "Please run /login",
+        )
+        for error in errors:
+            for prefix in ("", "Error: ", "error: "):
+                with self.subTest(error=error, prefix=prefix):
+                    output = f"CLI output\n{prefix}{error}"
+                    self.assertEqual(runner.broken_reason(output), local)
+                    self.assertEqual(runner.broken_reason(output, "claude"), local)
+                    self.assertEqual(runner.broken_reason(output, "claude@box"), ssh)
+        self.assertIsNone(runner.broken_reason(
+            "The helper documented when to log in and what the error: Not logged in means."
+        ))
+
+    def test_sandbox_prose_counts_only_when_the_cli_failed(self):
+        echoed = "user\nFix the `bwrap: setting up uid map` message in the docs\n...\ndone"
+        self.assertIsNone(runner.broken_reason(echoed, "codex@box", failed=False))
+        self.assertIn("sandbox", runner.broken_reason(echoed, "codex@box", failed=True))
+        self.assertIn("sandbox", runner.broken_reason("bwrap: no permissions", "codex", failed=False))
+
+    def test_work_benches_broken_slots_and_keeps_tier_on_fallback(self):
+        cases = (
+            ("claude", "Error: Invalid API key", "terminal"),
+            ("codex", "Failed to authenticate: OAuth session expired", "terminal"),
+            ("codex", "The command returned `bwrap: setting up uid map: Permission denied`.", "full_agents"),
+            ("codex", "The local command runner timed out before starting a process", "fleet_full_agents"),
+        )
+        for index, (slot, error, reason) in enumerate(cases):
+            def fake_run(cmd, **kwargs):
+                failed = cmd[0] == slot
+                kwargs["stdout"].write(error if failed else "done")
+                return subprocess.CompletedProcess(cmd, int(failed))
+
+            with self.subTest(error=error), patch.object(
+                config_manager, "config_dir", self.temp_dir
+            ), patch.object(runner.time, "time", return_value=10000), patch.object(
+                runner, "build_command", side_effect=lambda slot, *args, **kwargs: [slot]
+            ), patch.object(runner.subprocess, "run", side_effect=fake_run), patch.object(
+                runner, "pick", return_value="agy"
+            ) as pick, patch.object(runner.time, "sleep") as sleep:
+                job_id = f"broken-{index}"
+                runner.write_job({
+                    "id": job_id, "prompt": "test", "tier": "light", "agent": slot,
+                    "cwd": str(self.temp_dir), "status": "queued", "tried": [],
+                })
+                runner.work(job_id)
+                job = runner.read_job(job_id)
+                usage = runner.load_usage()
+                self.assertEqual(job["status"], "done")
+                self.assertEqual(job["tried"], [slot, "agy"])
+                self.assertEqual(job["tier"], "light")
+                self.assertNotIn("escalated", job)
+                self.assertEqual(pick.call_args.kwargs["tier"], "light")
+                self.assertEqual(usage["cooldown"][slot], 10000 + runner.BROKEN_SECONDS)
+                self.assertIn(reason, usage["reason"][slot])
+                sleep.assert_not_called()
+
+    def test_work_retries_claude_oauth_refresh_once_in_the_same_slot(self):
+        error = "Failed to authenticate: OAuth session expired and could not be refreshed"
+        for retry_code in (0, 1):
+            config_dir = self.temp_dir / str(retry_code)
+            config_dir.mkdir()
+            attempts = iter([(1, error), (retry_code, error if retry_code else "done")])
+
+            def fake_run(cmd, **kwargs):
+                code, output = next(attempts)
+                kwargs["stdout"].write(output)
+                return subprocess.CompletedProcess(cmd, code)
+
+            with self.subTest(retry_code=retry_code), patch.object(
+                config_manager, "config_dir", config_dir
+            ), patch.object(runner.time, "time", return_value=10000), patch.object(
+                runner, "build_command", return_value=["claude"]
+            ) as build, patch.object(runner.subprocess, "run", side_effect=fake_run), patch.object(
+                runner, "pick", return_value=None
+            ) as pick, patch.object(runner.time, "sleep") as sleep:
+                runner.write_job({
+                    "id": "oauth", "prompt": "test", "tier": "light", "agent": "claude",
+                    "model_override": "custom", "cwd": str(self.temp_dir), "status": "queued", "tried": [],
+                })
+                runner.work("oauth")
+                job = runner.read_job("oauth")
+                usage = runner.load_usage()
+                sleep.assert_called_once_with(10)
+                self.assertEqual([c.args[0] for c in build.call_args_list], ["claude", "claude"])
+                self.assertEqual([c.kwargs["model"] for c in build.call_args_list], ["custom", "custom"])
+                self.assertEqual(job["tried"], ["claude"])
+                self.assertEqual(job["tier"], "light")
+                self.assertEqual(len(job["attempts"]), 1 + retry_code)
+                if retry_code:
+                    self.assertEqual(job["status"], "failed")
+                    self.assertEqual(usage["cooldown"]["claude"], 10000 + runner.BROKEN_SECONDS)
+                    self.assertIn("on this machine", usage["reason"]["claude"])
+                    self.assertEqual(pick.call_args.kwargs["tier"], "light")
+                else:
+                    self.assertEqual(job["status"], "done")
+                    self.assertNotIn("claude", usage["cooldown"])
+                    pick.assert_not_called()
+
+    def test_work_increases_ssh_cooldown_and_resets_failure_count(self):
+        slots = ["claude@box", "codex@box", "agy@other"]
+        cases = (
+            (10000, slots[0], 255, 1, 300),
+            (10900, slots[1], 255, 2, 1200),
+            (12101, slots[0], 255, 3, 3600),
+            (15702, slots[1], 255, 4, 3600),
+            (22903, slots[0], 255, 1, 300),
+            (23204, slots[1], 255, 2, 1200),
+            (24405, slots[2], 0, 2, None),
+            (24406, slots[0], 0, 0, None),
+            (24407, slots[1], 255, 1, 300),
+        )
+
+        def fake_run(cmd, **kwargs):
+            output = "ssh: connect to host box port 22: Connection timed out" if code else "done"
+            kwargs["stdout"].write(output)
+            return subprocess.CompletedProcess(cmd, code)
+
+        with patch.object(config_manager, "config_dir", self.temp_dir), patch.object(
+            runner, "available_slots", return_value=slots
+        ), patch.object(runner, "_share_state", return_value=None), patch.object(
+            remote, "snapshot", return_value=None
+        ), patch.object(runner, "_ssh_env", return_value={}), patch.object(
+            runner, "build_command", side_effect=lambda slot, *args, **kwargs: [slot]
+        ), patch.object(runner.subprocess, "run", side_effect=fake_run), patch.object(
+            runner, "pick", return_value=None
+        ), patch.object(runner.time, "time") as clock:
+            for now, slot, code, count, cooldown in cases:
+                with self.subTest(now=now, slot=slot, code=code):
+                    clock.return_value = now
+                    runner.write_job({
+                        "id": "ssh", "prompt": "test", "agent": slot,
+                        "cwd": str(self.temp_dir), "status": "queued", "tried": [],
+                    })
+                    runner.work("ssh")
+                    usage = runner.load_usage()
+                    if cooldown is not None:
+                        self.assertEqual(usage["unreachable"]["box"], [count, now])
+                        for host_slot in slots[:2]:
+                            self.assertEqual(usage["cooldown"][host_slot], now + cooldown)
+                            self.assertIn("did not answer over SSH", usage["reason"][host_slot])
+                        self.assertNotIn(slots[2], usage["cooldown"])
+                    elif count:
+                        self.assertEqual(usage["unreachable"]["box"][0], count)
+                    else:
+                        self.assertNotIn("box", usage["unreachable"])
 
 
 if __name__ == "__main__":

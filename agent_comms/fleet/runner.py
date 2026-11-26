@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -74,9 +75,20 @@ TIMED_OUT = re.compile(r"^\[agy\] print timeout after", re.M)
 
 # The agent started but can't work at all on that machine (exit code is often still 0).
 BROKEN_PATTERNS = {
-    # Exact CLI error lines only: a helper writing *about* logins or sandboxes must not match.
-    "its sandbox can't start there": re.compile(r"^bwrap: |Failed to create unified exec process", re.M),
-    "it isn't logged in for SSH there (ssh in once and run that CLI to log in)": re.compile(r"^Waiting for authentication \(timeout|^Error: authentication timed out|^Please run /login", re.M),
+    "sandbox": re.compile(r"^bwrap: |Failed to create unified exec process", re.M),
+    # Codex sometimes only reports these in its own words, and it echoes the task, so they count
+    # only when the CLI also failed.
+    "sandbox_prose": re.compile(r"bwrap: setting up uid map|local command runner timed out before starting a process"),
+    # Anchor login errors so a helper's summary about authentication doesn't match.
+    "oauth_refresh": re.compile(
+        r"^(?:error:[ \t]*)?(?:Failed to authenticate|OAuth session expired)\b",
+        re.I | re.M,
+    ),
+    "login": re.compile(
+        r"^(?:error:[ \t]*)?(?:Waiting for authentication \(timeout|Please run /login"
+        r"|Not logged in|Invalid API key|authentication (?:failed or )?timed out)\b",
+        re.I | re.M,
+    ),
 }
 
 FOLDER_TOKEN = "@@AGENT_COMMS_FOLDER@@"
@@ -256,11 +268,46 @@ def _rejected_models(slot: str) -> set:
     return {m for m, t in load_usage().get("bad_models", {}).get(slot, {}).items() if now - t < BAD_MODEL_SECONDS}
 
 
-def broken_reason(output: str) -> Optional[str]:
-    for reason, pattern in BROKEN_PATTERNS.items():
-        if pattern.search(output):
-            return reason
+AUTH_RETRY_SECONDS = 10
+UNREACHABLE_COOLDOWNS = (UNREACHABLE_SECONDS, 20 * 60, 60 * 60)
+UNREACHABLE_RESET_SECONDS = 2 * 3600
+UNREACHABLE_REASON = "its machine did not answer over SSH (asleep or offline?)"
+
+
+def broken_reason(output: str, slot: str = "", failed: bool = True) -> Optional[str]:
+    if BROKEN_PATTERNS["sandbox"].search(output) or (failed and BROKEN_PATTERNS["sandbox_prose"].search(output)):
+        return (
+            "its sandbox can't start there (add the agent to full_agents for that host, "
+            "or fleet_full_agents for this machine, to run it without the sandbox)"
+        )
+    if BROKEN_PATTERNS["oauth_refresh"].search(output) or BROKEN_PATTERNS["login"].search(output):
+        if "@" in slot:
+            return "it isn't logged in for SSH there (ssh in once and run that CLI to log in)"
+        return "it isn't logged in on this machine (run that CLI once in a terminal to log in)"
     return None
+
+
+def _rest_unreachable_host(host: str, slots: List[str]):
+    def change(usage):
+        now = time.time()
+        unreachable = usage.setdefault("unreachable", {})
+        count, last_time = unreachable.get(host, (0, now))
+        if now - last_time > UNREACHABLE_RESET_SECONDS:
+            count = 0
+        count += 1
+        unreachable[host] = [count, now]
+        until = now + UNREACHABLE_COOLDOWNS[min(count, len(UNREACHABLE_COOLDOWNS)) - 1]
+        for slot in slots:
+            if until >= usage["cooldown"].get(slot, 0):
+                usage["cooldown"][slot] = until
+                usage.setdefault("reason", {})[slot] = UNREACHABLE_REASON
+    _change_usage(change)
+
+
+def _reset_unreachable_host(host: str):
+    def change(usage):
+        usage.get("unreachable", {}).pop(host, None)
+    _change_usage(change)
 
 
 def available_slots() -> List[str]:
@@ -478,6 +525,9 @@ def mcp_retry(arguments: Dict[str, Any]) -> str:
 
 
 def write_job(job: Dict[str, Any]):
+    # A worker that is still finishing must not undo a cancel.
+    if job.get("status") != "cancelled" and _cancelled(job["id"]):
+        return
     _write_atomic(_data_dir() / f"{job['id']}.json", json.dumps(job, indent=2))
 
 
@@ -608,7 +658,7 @@ def work(job_id: str):
     job.setdefault("tier", routing.tier_of(None, job["prompt"]))
     job.setdefault("model_provider", slot.partition("@")[0])
     default_retry = False
-    while slot and (slot not in job["tried"] or default_retry):
+    while slot and (slot not in job["tried"] or default_retry) and not _cancelled(job_id):
         provider = slot.partition("@")[0]
         model = None if default_retry else (
             job.get("model_override") if job.get("model_override") and provider == job["model_provider"]
@@ -654,42 +704,65 @@ def work(job_id: str):
             output, code = str(e), -1
 
         _record_minutes(slot, time.time() - job["started"], job["tier"])
-        if "@" in slot and output.startswith("BUSY:"):
+        host = slot.partition("@")[2]
+        if host and output.startswith("BUSY:"):
             code = BUSY_EXIT
         limited = bool(HELPER_LIMIT.search(output[-1500:]))
-        broken = broken_reason(output[-6000:])
+        failure_output = output[-6000:]
+        if len(output) > 6000 and output[-6001] != "\n":
+            # Preserve mid-line sandbox signatures without creating a false line start.
+            failure_output = " " + failure_output
+        broken = broken_reason(failure_output, slot, failed=code != 0)
         if TIMED_OUT.search(output[-1500:]) and code == 0:
             code = 1
         rejected = routing.model_rejected(output)
         accepted = not limited and not broken and code in (0, -1)
         if "@" in slot:
             # Only the attempt we keep may change the project; the next agent redoes a failed one.
-            output = _take_patch(job, output, apply=accepted)
+            output = _take_patch(job, output, apply=accepted and not _cancelled(job_id))
         job.update(output=output[-MAX_OUTPUT:], exit_code=code, finished=time.time())
         if accepted:
+            if host and code == 0:
+                _reset_unreachable_host(host)
             break
         if broken and code == 0:
             job["exit_code"] = code = 1
         job["attempts"].append({"agent": slot, "model": model, "exit_code": code, "error": output[-400:]})
-        if rejected and model is not None and not default_retry:
+        if host and code in (BUSY_EXIT, SSH_FAILED):
+            host_slots = [other for other in available_slots() if other.partition("@")[2] == host]
+            if slot not in host_slots:
+                host_slots.append(slot)
+            if code == SSH_FAILED:
+                _rest_unreachable_host(host, host_slots)
+            for other in host_slots:
+                if code == BUSY_EXIT:
+                    _cool_down(other, BUSY_SECONDS)
+                if other not in job["tried"]:
+                    job["tried"].append(other)
+        elif broken:
+            if (
+                provider == "claude"
+                and BROKEN_PATTERNS["oauth_refresh"].search(failure_output)
+                and not broken.startswith("its sandbox")
+                and slot not in job.get("auth_retry", [])
+            ):
+                job.setdefault("auth_retry", []).append(slot)
+                # Let the next iteration use the same slot and model.
+                job["tried"].remove(slot)
+                _record_run(slot)
+                write_job(job)
+                time.sleep(AUTH_RETRY_SECONDS)
+                continue
+            _cool_down(slot, BROKEN_SECONDS, reason=broken)
+        elif rejected and model is not None and not default_retry:
             _reject_model(slot, model)
             default_retry = True
             _record_run(slot)
             write_job(job)
             continue
-        default_retry = False
-        host = slot.partition("@")[2]
-        if host and code in (BUSY_EXIT, SSH_FAILED):
-            # The machine, not the agent, is the problem: rest the whole machine briefly.
-            for other in available_slots():
-                if other.partition("@")[2] == host:
-                    _cool_down(other, BUSY_SECONDS if code == BUSY_EXIT else UNREACHABLE_SECONDS)
-                    if other not in job["tried"]:
-                        job["tried"].append(other)
-        elif broken:
-            _cool_down(slot, BROKEN_SECONDS, reason=broken)
         else:
             _cool_down(slot, COOLDOWN_SECONDS if limited else FAILED_SECONDS)
+        default_retry = False
         write_job(job)
         tier = job["tier"]
         if not (limited or broken or rejected or code in (BUSY_EXIT, SSH_FAILED)):
@@ -709,17 +782,29 @@ def work(job_id: str):
     write_job(job)
 
 
-def wait(job_ids: List[str], timeout: float = 1800, any_done: bool = False) -> List[Dict[str, Any]]:
+FINISHED = ("done", "failed", "cancelled")
+# Longest a check_jobs call blocks. Claude Code gives a tool call 120 s before moving it to the
+# background, and a blocked call used to hold up every later call to this server.
+CHECK_WAIT_MAX = {"codex": 840}
+CHECK_WAIT_DEFAULT = 100
+
+
+def wait(job_ids: List[str], timeout: float = 1800, any_done: bool = False,
+         stop: Optional[threading.Event] = None) -> List[Dict[str, Any]]:
     end = time.time() + min(timeout, 900)
     pending = None
     while True:
         jobs = [read_job(j) for j in job_ids]
-        finished = {j["id"] for j in jobs if j and j["status"] in ("done", "failed")}
+        finished = {j["id"] for j in jobs if j and j["status"] in FINISHED}
         if pending is None:
             pending = {jid for jid, j in zip(job_ids, jobs) if j and j["status"] in ("queued", "running")}
-        if (any_done and bool(pending & finished)) or all(j and j["status"] in ("done", "failed") for j in jobs) or time.time() > end:
+        if (any_done and bool(pending & finished)) or all(j and j["status"] in FINISHED for j in jobs) or time.time() > end:
             return jobs
-        time.sleep(2)
+        if stop is not None:
+            if stop.wait(2):
+                return jobs
+        else:
+            time.sleep(2)
 
 
 def mcp_run(arguments: Dict[str, Any], folder: str, client_name: str = "") -> str:
@@ -734,19 +819,85 @@ def mcp_run(arguments: Dict[str, Any], folder: str, client_name: str = "") -> st
     return json.dumps({
         "jobs": rows,
         "notes": notes,
-        "next": "Don't sit idle: keep at least one part (one no helper has) and do it now. Call check_jobs with any_done=true (wait_seconds up to 600) to review each result as it lands; only block-wait when you have nothing left to do. If a job failed, read its attempts and tell the user why before doing that part yourself.",
+        "next": "Don't sit idle: keep at least one part (one no helper has) and do it now. Call check_jobs with any_done=true and wait_seconds=90 to review each result as it lands (call it again while jobs are still running); only block-wait when you have nothing left to do. Call cancel_job for a job you no longer need. If a job failed, read its attempts and tell the user why before doing that part yourself.",
     }, indent=2)
 
 
-def mcp_check(job_ids: List[str], wait_seconds: float = 0, any_done: bool = False) -> str:
-    jobs = wait(job_ids, wait_seconds or 0, any_done=any_done)
-    return json.dumps([
+def mcp_check(job_ids: List[str], wait_seconds: float = 0, any_done: bool = False,
+              client_name: str = "", stop: Optional[threading.Event] = None) -> str:
+    caller = detect_caller(client_name) or ""
+    limit = CHECK_WAIT_MAX.get(caller, CHECK_WAIT_DEFAULT)
+    jobs = wait(job_ids, min(wait_seconds or 0, limit), any_done=any_done, stop=stop)
+    rows = [
         {
             "id": j["id"], "agent": j["agent"], "status": j["status"], "exit_code": j.get("exit_code"),
             "attempts": [f"{a['agent']} exit {a['exit_code']}: {a['error'].strip()[-200:]}" for a in j.get("attempts", [])],
             "output": j.get("output"), "tier": j.get("tier"), "model": j.get("model"),
             **({"hint": "If this result is not good enough, call retry_job with feedback (reruns one tier up)."}
                if j["status"] in ("done", "failed") and j.get("tier") != "heavy" else {}),
+            **({"hint": "Still running: keep working on your own part and call check_jobs again "
+                        "(or cancel_job if you no longer need it)."}
+               if j["status"] in ("queued", "running") else {}),
         } if j else None
         for j in jobs
-    ], indent=2)
+    ]
+    return json.dumps(rows, indent=2)
+
+
+def cancel(job_id: str) -> Dict[str, Any]:
+    import signal
+
+    job = read_job(job_id)
+    if job is None:
+        return {"error": f"No job '{job_id}'."}
+    if job["status"] in FINISHED:
+        return {**job, "note": f"Job is already {job['status']}."}
+
+    worker_pid = job.get("pid")
+    own_pid = os.getpid()
+    can_stop = isinstance(worker_pid, int) and worker_pid > 0 and worker_pid != own_pid
+    # Let the worker see the marker before it can start its completion steps.
+    (_data_dir() / f"{job_id}.cancelled").touch()
+    if can_stop and _alive(worker_pid):
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/PID", str(worker_pid), "/T", "/F"],
+                           capture_output=True, check=True)
+        else:
+            def descendants(pid):
+                result = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
+                if result.returncode != 1:  # pgrep returns 1 when there are no children.
+                    result.check_returncode()
+                for child in map(int, result.stdout.split()):
+                    if child != own_pid:
+                        yield from descendants(child)
+                        yield child
+
+            pids = [*descendants(worker_pid), worker_pid]
+
+            def send_signal(pid, signum):
+                if _alive(pid):
+                    try:
+                        os.kill(pid, signum)
+                    except ProcessLookupError:
+                        pass
+
+            for pid in pids:
+                send_signal(pid, signal.SIGTERM)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and any(_alive(pid) for pid in pids):
+                time.sleep(0.05)
+            for pid in pids:
+                send_signal(pid, signal.SIGKILL)
+
+    job.update(
+        status="cancelled",
+        finished=time.time(),
+        output=(job.get("output") or "")
+        + "\n(cancelled by the coordinator; no changes from this job were applied after this point)",
+    )
+    write_job(job)
+    return job
+
+
+def _cancelled(job_id: str) -> bool:
+    return (_data_dir() / f"{job_id}.cancelled").exists()

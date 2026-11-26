@@ -63,13 +63,13 @@ agent-comms config set autosave_every 3
 
 ## Sharing Work Across Agents
 
-For big tasks, helpers do most (70–80%) of the work, **and the coordinator works too**. The agent you talk to plans the work, hands out 70–80% of the parts to helpers, and always keeps at least one real part for itself to do while helpers run so it is never idle just waiting. As it finishes its own work, it checks for completed helpers (`check_jobs` with `any_done=true`) to review and integrate results as they land, and only block-waits when it has nothing left to do before running the final tests. Helpers can't hand their tasks on. When possible, each task goes to a different provider, and the agent asking for help uses its own provider last so one subscription doesn't pay for everything. It balances work across providers using tier-weighted minutes worked in the last 5 hours as a stand-in for tokens. A usage-limit message like "session limit" rests that agent for an hour and moves the task to another agent. Agents whose sandbox can't start or that aren't logged in on a machine rest 6 hours, and `agent-comms agents` shows why. If a machine can't be reached over SSH, only that machine rests 5 minutes. If every agent tried fails, the failed task lists what each agent hit.
+For big tasks, helpers do most (70–80%) of the work, **and the coordinator works too**. The agent you talk to plans the work, hands out 70–80% of the parts to helpers, and always keeps at least one real part for itself to do while helpers run so it is never idle just waiting. As it finishes its own work, it checks for completed helpers (`check_jobs` with `any_done=true`) to review and integrate results as they land, and only block-waits when it has nothing left to do before running the final tests. Helpers can't hand their tasks on. When possible, each task goes to a different provider, and the agent asking for help uses its own provider last so one subscription doesn't pay for everything. It balances work across providers using tier-weighted minutes worked in the last 5 hours as a stand-in for tokens. A usage-limit message like "session limit" rests that agent for an hour and moves the task to another agent. Agents whose sandbox can't start or that aren't logged in on a machine rest 6 hours, and `agent-comms agents` shows why (a Claude "OAuth session expired" error is first retried once after 10 seconds, since it is usually a token refresh racing the coordinator's own session). None of these count as a weak result, so they don't push the task to a stronger tier. If a machine can't be reached over SSH (asleep or offline), only that machine rests: 5 minutes, then 20, then 60 if it keeps failing. If every agent tried fails, the failed task lists what each agent hit.
 
 ### Model Routing
 
 Each helper task gets a routing tier — `light`, `standard`, or `heavy` — guessed automatically from the task text (or set explicitly via `--tier` / `--model` on the CLI, or `{task, tier, model}` items in `run_on_agents`). Each provider runs its own model for that tier so quick lookups, docs, and small edits use cheap, fast models while architecture and hard debugging get top models. Work is counted in minutes weighted by tier cost (`light=0.25`, `standard=0.6`, `heavy=1.0`). If a CLI rejects a configured model (unknown or unavailable on that account), the runner automatically falls back to that CLI's own default model.
 
-**Quality is never traded for cost.** The guess is cautious: `light` only for clearly read-only or docs-only work; anything that changes code is at least `standard`. If a helper fails, its next attempt runs one tier up. If a result comes back wrong or weak, the coordinator calls `retry_job` with feedback (CLI: `agent-comms jobs --retry ID --feedback "..."`), which reruns it one tier up on a different provider. A model a machine's CLI rejects is skipped on that machine for 24 hours.
+**Quality is never traded for cost.** The guess is cautious: `light` only for clearly read-only or docs-only work; anything that changes code is at least `standard`. If a helper fails, its next attempt runs one tier up. If a result comes back wrong or weak, the coordinator calls `retry_job` with feedback (CLI: `agent-comms jobs --retry ID --feedback "..."`), which reruns it one tier up on a different provider. A job the coordinator no longer needs (it did that part itself) is stopped with `cancel_job` (CLI: `agent-comms jobs --cancel ID`), which ends the helper and its child processes so it can't apply a clashing change later. A model a machine's CLI rejects is skipped on that machine for 24 hours.
 
 | Provider | `light` (0.25x) | `standard` (0.6x) | `heavy` (1.0x) |
 | :--- | :--- | :--- | :--- |
@@ -111,7 +111,7 @@ agent-comms jobs
 agent-comms jobs <id>
 ```
 
-Inside an agent chat, the agent can use the MCP tools `save_progress`, `run_on_agents`, `check_jobs`, `agent_status`, and `resume_latest` to do the same work. For Codex, the installer adds `env_vars = ["SSH_AUTH_SOCK"]` and `tool_timeout_sec = 900` to the `agent-comms` MCP server entry.
+Inside an agent chat, the agent can use the MCP tools `save_progress`, `run_on_agents`, `check_jobs`, `retry_job`, `cancel_job`, `agent_status`, and `resume_latest` to do the same work. The MCP server answers calls concurrently, and one `check_jobs` call waits at most about 100 seconds (14 minutes from Codex), so it never runs into the client's tool timeout or holds up other calls; the agent calls it again while jobs still run. For Codex, the installer adds `env_vars = ["SSH_AUTH_SOCK"]` and `tool_timeout_sec = 900` to the `agent-comms` MCP server entry.
 
 **Permissions:** By default, helpers run in each CLI's auto mode: `claude --permission-mode auto`, `agy --mode auto`, or Codex's `workspace-write` sandbox (with network access enabled for Codex helpers). They can run builds and tests while risky actions are still checked. Set `fleet_permissions` to `full` to skip all checks for all helpers:
 ```bash
@@ -362,7 +362,7 @@ Agent Comms includes full MCP tooling for Context Capsules, Unified Storage, Clo
 - `push_handoff_capsule` & `pull_handoff_capsule` & `list_saved_capsules`
 - `start_cross_session` & `scan_network_peers`
 - `check_quota_status`, `record_usage_and_guard`, & `preemptive_quota_evacuate`
-- `save_progress`, `resume_latest`, `run_on_agents`, `check_jobs`, & `agent_status`
+- `save_progress`, `resume_latest`, `run_on_agents`, `check_jobs`, `retry_job`, `cancel_job`, & `agent_status`
 
 Add to your MCP settings file:
 ```json

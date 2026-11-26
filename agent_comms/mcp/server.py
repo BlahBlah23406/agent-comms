@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -44,6 +45,7 @@ class AgentCommsMCPServer:
     def __init__(self, workspace_path: Optional[Path] = None):
         self.workspace_path = workspace_path or Path.cwd()
         self.client_name = ""
+        self._calls: Dict[Any, "asyncio.Task"] = {}
         self.store = CapsuleStore()
         self.packager = CapsulePackager(workspace_path=self.workspace_path, store=self.store)
         self.unpacker = CapsuleUnpacker(workspace_path=self.workspace_path)
@@ -280,7 +282,7 @@ class AgentCommsMCPServer:
             },
             {
                 "name": "check_jobs",
-                "description": "Shows the status and output of helper jobs. Set wait_seconds to wait for them to finish. Set any_done=true to return as soon as one job finishes so you can review it while the rest run.",
+                "description": "Shows the status and output of helper jobs. Set wait_seconds to wait for them to finish (at most about 90 s per call, so it never hits the client's tool timeout; call again while jobs still run). Set any_done=true to return as soon as one job finishes so you can review it while the rest run.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -290,6 +292,11 @@ class AgentCommsMCPServer:
                     },
                     "required": ["job_ids"],
                 },
+            },
+            {
+                "name": "cancel_job",
+                "description": "Stops a helper job you no longer need (for example, you did that part yourself), including the agent it started, so it can't apply changes later.",
+                "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"]},
             },
             {
                 "name": "agent_status",
@@ -545,12 +552,23 @@ class AgentCommsMCPServer:
 
         elif name == "check_jobs":
             runner = _fleet()
-            return await asyncio.to_thread(
-                runner.mcp_check,
-                arguments["job_ids"],
-                arguments.get("wait_seconds", 0),
-                any_done=arguments.get("any_done", False),
-            )
+            stop = threading.Event()
+            try:
+                return await asyncio.to_thread(
+                    runner.mcp_check,
+                    arguments["job_ids"],
+                    arguments.get("wait_seconds", 0),
+                    any_done=arguments.get("any_done", False),
+                    client_name=self.client_name,
+                    stop=stop,
+                )
+            finally:
+                # A cancelled call leaves its thread behind; tell it to stop waiting.
+                stop.set()
+
+        elif name == "cancel_job":
+            runner = _fleet()
+            return json.dumps(await asyncio.to_thread(runner.cancel, arguments["job_id"]), indent=2, default=str)
 
         elif name == "agent_status":
             runner = _fleet()
@@ -610,16 +628,18 @@ class AgentCommsMCPServer:
                     "result": {"tools": self.get_tools()},
                 }
             elif method == "tools/call":
-                tool_name = params.get("name")
-                args = params.get("arguments", {})
-                tool_result = await self.handle_tool_call(tool_name, args)
-                response = {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
-                        "content": [{"type": "text", "text": tool_result}]
-                    },
-                }
+                # Each call runs on its own, so a long check_jobs wait can't hold up the calls after it.
+                task = asyncio.create_task(self._serve_call(msg_id, params))
+                self._calls[msg_id] = task
+                task.add_done_callback(lambda _t, i=msg_id: self._calls.pop(i, None))
+                continue
+            elif method == "notifications/cancelled":
+                task = self._calls.get((params or {}).get("requestId"))
+                if task:
+                    task.cancel()
+                continue
+            elif msg_id is None:
+                continue
             else:
                 response = {
                     "jsonrpc": "2.0",
@@ -627,5 +647,21 @@ class AgentCommsMCPServer:
                     "error": {"code": -32601, "message": f"Method not found: {method}"},
                 }
 
-            sys.stdout.write(json.dumps(response) + "\n")
-            sys.stdout.flush()
+            self._send(response)
+
+        if self._calls:
+            await asyncio.gather(*self._calls.values(), return_exceptions=True)
+
+    def _send(self, response: Dict[str, Any]):
+        # Only the event loop thread writes, and a write is never split by an await.
+        sys.stdout.write(json.dumps(response) + "\n")
+        sys.stdout.flush()
+
+    async def _serve_call(self, msg_id: Any, params: Dict[str, Any]):
+        try:
+            tool_result = await self.handle_tool_call(params.get("name"), params.get("arguments", {}) or {})
+        except asyncio.CancelledError:
+            return  # the client cancelled it and expects no reply
+        except Exception as e:
+            tool_result = json.dumps({"error": f"{type(e).__name__}: {e}"})
+        self._send({"jsonrpc": "2.0", "id": msg_id, "result": {"content": [{"type": "text", "text": tool_result}]}})

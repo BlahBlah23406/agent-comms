@@ -35,9 +35,10 @@ This machine is `{alias}`. Other machines: {peers}.
      Set `tier` on a task when obvious (`light` for lookups/docs/small edits, `heavy` for design/hard
      debugging), otherwise leave it to be guessed.
    - Do your own part while helpers run, then call `check_jobs` with `any_done=true` (and `wait_seconds`
-     600) to review and integrate each result as it lands. Only block-wait for the remaining jobs when
-     you have nothing left to do yourself, then run the final tests. If a result is wrong, send a
-     follow-up task instead of redoing it yourself.
+     90; call it again while jobs still run) to review and integrate each result as it lands. Only
+     block-wait for the remaining jobs when you have nothing left to do yourself, then run the final
+     tests. If a result is wrong, send a follow-up task instead of redoing it yourself. If you end up
+     doing a helper's part yourself, call `cancel_job` so it can't apply a clashing change later.
    - Do the whole task yourself only when it is small (a few minutes), the user says not to use other
      agents, or every helper failed (then tell the user why in one line, from the job's `attempts`).
 3. Read every helper's result before you tell the user it is done.
@@ -53,8 +54,8 @@ APP_GUIDANCE = """You are connected to the agent-comms tools. Follow these rules
    hand 70-80% out with run_on_agents (set folder to the project folder; set tier to light for
    lookups/docs/small edits or heavy for design/hard debugging when obvious, otherwise leave it),
    and always keep one real part for yourself to work on while helpers run. Use check_jobs with
-   any_done=true to review and integrate each result as it lands, and only block-wait when you have
-   nothing left to do. Don't do this if I say not to.
+   any_done=true and wait_seconds=90 (call it again while jobs still run) to review and integrate each
+   result as it lands, and only block-wait when you have nothing left to do. Don't do this if I say not to.
 """
 
 
@@ -144,7 +145,7 @@ def install_codex(home: Path, python: str, alias: str):
 CODEX_OPTIONS = [
     # Codex gives MCP servers only a few env vars; without the SSH agent a key with a passphrase fails.
     'env_vars = ["SSH_AUTH_SOCK"]',
-    # check_jobs can wait up to 10 minutes; Codex's default tool timeout is 60 seconds.
+    # check_jobs waits up to 14 minutes for Codex; Codex's default tool timeout is 60 seconds.
     "tool_timeout_sec = 900",
 ]
 
@@ -213,7 +214,7 @@ def install_all(home: Path, alias: str, peers: List[str], python: str = sys.exec
 
 
 # Bump when GUIDANCE, hooks or Codex options change, so existing installs pick them up.
-INSTALL_VERSION = 4
+INSTALL_VERSION = 5
 
 
 def refresh_if_outdated(python: str = sys.executable) -> bool:
