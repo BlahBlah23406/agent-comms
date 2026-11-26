@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -42,9 +43,9 @@ def _git(folder: Path, *args: str, check: bool = False) -> subprocess.CompletedP
     )
 
 
-def _run(cmd: list, cwd: Path, timeout: int) -> tuple[str, int]:
+def _run(cmd: list, cwd: Path, timeout: int, extra_env: Optional[Dict[str, str]] = None) -> tuple[str, int]:
     cmd = [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
-    env = {**os.environ, "AGENT_COMMS_HELPER": "1"}
+    env = {**os.environ, "AGENT_COMMS_HELPER": "1", **(extra_env or {})}
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:
         try:
             code = subprocess.run(cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
@@ -112,6 +113,27 @@ def _snapshot_tree(data: str) -> Optional[Path]:
     return tree
 
 
+STALE_TREE_SECONDS = 6 * 3600
+
+
+def _clean_stale_trees(folder: Optional[Path] = None):
+    """Throwaway copies left by jobs that were killed (reboot, cancel) would fill the disk."""
+    now = time.time()
+    for tree in Path(tempfile.gettempdir()).glob("agent-comms-job-*"):
+        try:
+            if now - tree.stat().st_mtime < STALE_TREE_SECONDS:
+                continue
+            for name in DEPENDENCY_DIRS:
+                link = tree / name
+                if link.is_symlink() or getattr(os.path, "isjunction", lambda _p: False)(link):
+                    _remove_link(link)
+            shutil.rmtree(tree, ignore_errors=True)
+        except OSError:
+            continue
+    if folder and folder.is_dir():
+        _git(folder, "worktree", "prune")
+
+
 def run(encoded: str) -> int:
     spec = json.loads(base64.b64decode(encoded).decode("utf-8"))
     if spec.get("snapshot"):
@@ -128,9 +150,49 @@ def run(encoded: str) -> int:
             return BUSY_EXIT
         marker.touch()
     try:
+        _clean_stale_trees(Path(spec.get("folder") or "~").expanduser())
         return _run_here(spec)
     finally:
         marker.unlink(missing_ok=True)
+
+
+DEPENDENCY_DIRS = ("node_modules", ".venv", "venv")
+
+
+def _is_same_repo(dir1: Path, dir2: Path) -> bool:
+    r1 = _git(dir1, "rev-parse", "--git-common-dir")
+    r2 = _git(dir2, "rev-parse", "--git-common-dir")
+    if r1.returncode != 0 or r2.returncode != 0:
+        return False
+    c1 = (dir1 / r1.stdout.strip()).resolve()
+    c2 = (dir2 / r2.stdout.strip()).resolve()
+    return c1 == c2
+
+
+def _link_dir(src: Path, dst: Path) -> bool:
+    try:
+        if sys.platform == "win32":
+            res = subprocess.run(["cmd", "/c", "mklink", "/J", str(dst), str(src.resolve())],
+                                 capture_output=True, text=True)
+            return res.returncode == 0
+        else:
+            os.symlink(str(src.resolve()), str(dst))
+            return True
+    except OSError:
+        return False
+
+
+def _remove_link(path: Path) -> None:
+    try:
+        if sys.platform == "win32":
+            try:
+                os.unlink(path)
+            except OSError:
+                os.rmdir(path)
+        else:
+            os.unlink(path)
+    except OSError:
+        pass
 
 
 def _run_here(spec: Dict[str, Any]) -> int:
@@ -144,26 +206,49 @@ def _run_here(spec: Dict[str, Any]) -> int:
         copied = tree is not None
     workdir = tree or folder
     cmd = [part.replace(FOLDER_TOKEN, str(workdir)) for part in spec["cmd"]]
-    before = _git(folder, "status", "--porcelain").stdout if tree else ""
-    output, code = _run(cmd, workdir, int(spec.get("timeout") or 1800))
-    print(output)
-    if tree and not copied and _git(folder, "status", "--porcelain").stdout != before:
-        print(f"(warning: the helper also changed this machine's own copy at {folder}; those changes were left there)")
 
-    if tree:
-        _git(tree, "add", "-A")
-        patch = _git(tree, "diff", "--cached", "--binary", "HEAD").stdout
-        if patch.strip():
-            print(PATCH_START)
-            print(patch, end="" if patch.endswith("\n") else "\n")
-            print(PATCH_END)
-        if copied:
-            shutil.rmtree(tree, ignore_errors=True)
+    linked_dirs: list[Path] = []
+    if tree and not copied and folder.is_dir() and _is_same_repo(folder, tree):
+        for name in DEPENDENCY_DIRS:
+            src = folder / name
+            dst = tree / name
+            if src.is_dir() and not os.path.lexists(dst):
+                if _link_dir(src, dst):
+                    linked_dirs.append(dst)
+
+    try:
+        before = _git(folder, "status", "--porcelain").stdout if tree else ""
+        extra_env = {"AGENT_COMMS_THROWAWAY": "1"} if tree else None
+        output, code = _run(cmd, workdir, int(spec.get("timeout") or 1800), extra_env=extra_env)
+        if tree:
+            print("(note: this helper worked in a throwaway copy without installed dependencies, build outputs or .env files; only source changes come back)")
+        print(output)
+        if tree and not copied and _git(folder, "status", "--porcelain").stdout != before:
+            print(f"(warning: the helper also changed this machine's own copy at {folder}; those changes were left there)")
+
+        if tree:
+            for dst in linked_dirs:
+                _remove_link(dst)
+            linked_dirs.clear()
+
+            exclude_args = [f":(exclude){name}" for name in DEPENDENCY_DIRS]
+            _git(tree, "add", "-A", "--", ".", *exclude_args)
+            patch = _git(tree, "diff", "--cached", "--binary", "HEAD").stdout
+            if patch.strip():
+                print(PATCH_START)
+                print(patch, end="" if patch.endswith("\n") else "\n")
+                print(PATCH_END)
         else:
-            _git(folder, "worktree", "remove", "--force", str(tree))
-    else:
-        print("(note: worked in this machine's own copy of the project, so file changes stayed here)")
-    return code
+            print("(note: worked in this machine's own copy of the project, so file changes stayed here)")
+        return code
+    finally:
+        for dst in linked_dirs:
+            _remove_link(dst)
+        if tree:
+            if copied:
+                shutil.rmtree(tree, ignore_errors=True)
+            else:
+                _git(folder, "worktree", "remove", "--force", str(tree))
 
 
 if __name__ == "__main__":

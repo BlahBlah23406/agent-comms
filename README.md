@@ -98,6 +98,32 @@ See available agents and their runs and minutes worked in the last 5 hours.
 agent-comms agents
 ```
 
+### Tuning Each Machine
+
+Work is spread by provider first (one subscription covers a provider on every machine). Among machines that run the same provider, each machine's **weight** decides how much it is used. This machine has weight `1.0`. Other machines default to `0.7`, so helpers stay on this machine a little more often, where they're faster to start and can see the project's dependencies. A machine with weight `0.5` gets about half the jobs of an equally free `1.0` machine. Weight `0` means it's never picked automatically, though naming it (`--agent codex@my-server`) still works.
+
+Each machine can also run its own model per provider and tier, which beats `fleet_models`, which beats the built-in table. An empty model means that CLI's own default.
+
+```bash
+agent-comms fleet show                       # every machine, its weight and the model per agent/tier
+agent-comms fleet weight --remote 0.5        # default for machines with no weight of their own
+agent-comms fleet weight my-server 0.3       # use this one even less
+agent-comms fleet weight local 1.0           # this machine
+agent-comms fleet model claude heavy opus --host my-server   # that machine runs opus for heavy work
+agent-comms fleet model codex light -  --host my-server      # remove the override
+```
+
+The settings are `fleet_local_weight`, `fleet_remote_weight` and, per entry in `fleet_hosts`, `weight` and `models` (for example `{"claude": {"heavy": "opus"}}`).
+
+### Projects That Run on One Machine
+
+A helper on another machine never touches that machine's own copy of the project, and never touches the one where your project runs. It works in a throwaway copy made from your current state (committed, staged, and new files that aren't ignored) and sends back a git patch of its source changes. The patch is applied to your project on the machine that asked, so a running dev server there picks the changes up as usual.
+
+- **Not copied over:** anything in `.gitignore`, such as `node_modules`, `.venv`, build output like `.next` or `dist`, and `.env` files with secrets. If that machine has its own copy of the project, its `node_modules` / `.venv` are linked into the throwaway copy so tests can run there. Otherwise the helper installs dependencies itself or skips running the app.
+- **Not copied back:** build output and installed dependencies. Rebuild on your machine. If a helper changed a dependency file (`package.json`, a lockfile, `requirements.txt`, `pyproject.toml`, …), the job result says so, so you know to run `npm install` or the equivalent first.
+- **Not reachable from the helper:** services that only listen on your machine's `localhost`, such as your dev server or a local database. Test against the running app yourself, or keep that part of the task on this machine.
+- A patch over 20 MB isn't applied, because that usually means build output isn't ignored. It's saved so you can look at it. A patch that doesn't apply because of line-ending differences between Windows and macOS/Linux is retried with whitespace ignored.
+
 Hand tasks to other agents in the background (or add `--wait` to wait for results, and `--tier` or `--model` to override routing):
 ```bash
 agent-comms run "task one" "task two"

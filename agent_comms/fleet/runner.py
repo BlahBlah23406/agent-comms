@@ -92,6 +92,14 @@ BROKEN_PATTERNS = {
 }
 
 FOLDER_TOKEN = "@@AGENT_COMMS_FOLDER@@"
+# Remote helpers may share that machine's installed dependencies (linked in), and that machine may be
+# running the project, so they must not install anything into it.
+REMOTE_NOTE = (
+    "\n\nYou are on another machine, in a throwaway copy of the project. Installed dependencies (node_modules, "
+    ".venv) may be linked from that machine's own copy, so never run a package installer (npm/pnpm/yarn install, "
+    "pip install, etc.); if the task needs a new or upgraded dependency, edit the manifest/lockfile only and say so. "
+    "Build outputs and .env files are not here, and the project's machine's localhost services aren't reachable."
+)
 HELPER_ENV = "AGENT_COMMS_HELPER"
 WORKER_PREFIX = (
     "You are a helper agent. Your project folder is {folder} (the current folder). Read and edit files only "
@@ -644,6 +652,9 @@ def _share_state(job: Dict[str, Any]) -> Optional[str]:
     return capsule.capsule_id
 
 
+PATCH_LIMIT_MB = 20
+
+
 def _take_patch(job: Dict[str, Any], output: str, apply: bool = True) -> str:
     """Pulls the helper's patch out of the output and applies it to the local project."""
     if remote.PATCH_START not in output:
@@ -653,16 +664,45 @@ def _take_patch(job: Dict[str, Any], output: str, apply: bool = True) -> str:
     patch = patch.lstrip("\n")
     patch_file = _data_dir() / f"{job['id']}.patch"
     patch_file.write_text(patch, encoding="utf-8")
+
+    size_mb = len(patch.encode("utf-8")) / (1024 * 1024)
+    if size_mb > PATCH_LIMIT_MB:
+        n_mb = f"{size_mb:.1f}".rstrip("0").rstrip(".") or "0"
+        note = f"(the helper's patch is {n_mb} MB, which usually means build output that isn't in .gitignore was included; not applied, saved at {patch_file})"
+        return f"{before.rstrip()}\n{after.strip()}\n{note}".strip()
+
     if not apply:
         return f"{before.rstrip()}\n{after.strip()}\n(this attempt failed, so its changes were not applied; patch saved at {patch_file})".strip()
+
     res = subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch_file)], cwd=job["cwd"], capture_output=True, text=True)
     if res.returncode != 0:
         res = subprocess.run(["git", "apply", "--3way", "--whitespace=nowarn", str(patch_file)], cwd=job["cwd"], capture_output=True, text=True)
-    note = (
-        "(file changes from the helper were applied to this project)"
-        if res.returncode == 0
-        else f"(could not apply the helper's changes automatically; patch saved at {patch_file}: {res.stderr.strip()[:300]})"
-    )
+    if res.returncode != 0:
+        res = subprocess.run(["git", "apply", "--ignore-whitespace", "--whitespace=nowarn", str(patch_file)], cwd=job["cwd"], capture_output=True, text=True)
+
+    if res.returncode == 0:
+        note = "(file changes from the helper were applied to this project)"
+        import fnmatch
+        manifest_patterns = (
+            "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb",
+            "requirements*.txt", "pyproject.toml", "poetry.lock", "uv.lock",
+            "Cargo.toml", "Cargo.lock", "go.mod", "go.sum", "Gemfile", "Gemfile.lock",
+        )
+        diff_re = re.compile(r'^diff --git (?:a/|"a/)(.+?)(?:"|\b)\s+(?:b/|"b/)(.+?)(?:"|$)')
+        touched: List[str] = []
+        for line in patch.splitlines():
+            m = diff_re.match(line)
+            if m:
+                for cand in (m.group(2), m.group(1)):
+                    fname = Path(cand).name
+                    if any(fnmatch.fnmatch(fname, pat) for pat in manifest_patterns):
+                        if cand not in touched:
+                            touched.append(cand)
+                        break
+        if touched:
+            note += f"\n(the helper changed dependencies ({', '.join(touched)}); install them on this machine, e.g. npm install, before building or running)"
+    else:
+        note = f"(could not apply the helper's changes automatically; patch saved at {patch_file}: {res.stderr.strip()[:300]})"
     return f"{before.rstrip()}\n{after.strip()}\n{note}".strip()
 
 
@@ -688,7 +728,7 @@ def work(job_id: str):
         job["model"] = model
         job.update(agent=slot, status="running", started=time.time(), pid=os.getpid())
         # A remote machine fills in its own throwaway folder.
-        prompt = template if "@" in slot else template.replace(FOLDER_TOKEN, job["cwd"])
+        prompt = template + REMOTE_NOTE if "@" in slot else template.replace(FOLDER_TOKEN, job["cwd"])
         if slot not in job["tried"]:
             job["tried"].append(slot)
         write_job(job)
