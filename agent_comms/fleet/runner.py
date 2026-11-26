@@ -663,7 +663,8 @@ def _take_patch(job: Dict[str, Any], output: str, apply: bool = True) -> str:
     patch, _, after = rest.partition(remote.PATCH_END)
     patch = patch.lstrip("\n")
     patch_file = _data_dir() / f"{job['id']}.patch"
-    patch_file.write_text(patch, encoding="utf-8")
+    # newline="" keeps the patch byte-exact; Windows text mode would turn every \n into \r\n.
+    patch_file.write_text(patch, encoding="utf-8", newline="")
 
     size_mb = len(patch.encode("utf-8")) / (1024 * 1024)
     if size_mb > PATCH_LIMIT_MB:

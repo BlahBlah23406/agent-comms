@@ -262,10 +262,6 @@ class TestRemoteAssets(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"line1\nline2 modified\r\n")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestStaleTrees(unittest.TestCase):
     @unittest.skipIf(sys.platform == "win32", "uses a symlink")
     def test_old_trees_removed_but_linked_folders_survive(self):
@@ -290,3 +286,7 @@ class TestStaleTrees(unittest.TestCase):
 
     def test_remote_prompt_forbids_installing(self):
         self.assertIn("never run a package installer", runner.REMOTE_NOTE)
+
+
+if __name__ == "__main__":
+    unittest.main()
