@@ -6,13 +6,17 @@ and CapsuleStore fleet-wide synchronization.
 """
 
 import json
+import os
 import shutil
+import threading
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from fastapi.testclient import TestClient
 
 from agent_comms.capsule.server import CapsuleStorageServer, create_storage_app
+from agent_comms.capsule.cloud.relay import StorageServerProvider, reset_unreachable_cache
 from agent_comms.capsule.store import CapsuleStore
 from agent_comms.models.capsule import (
     AgentMetadata,
@@ -114,6 +118,115 @@ class TestCapsuleStorageServer(unittest.TestCase):
         new_server = CapsuleStorageServer(storage_dir=self.temp_dir)
         self.assertEqual(len(new_server._index), 1)
         self.assertIsNotNone(new_server.get_capsule(cap.capsule_id))
+
+
+    def test_detects_file_written_after_startup(self):
+        cap = create_sample_capsule("TASK-LATE", "Written Directly")
+        self.assertEqual(self.server.list_capsules(), [])
+        (self.temp_dir / f"{cap.task_id}_{cap.capsule_id}.json").write_text(
+            cap.model_dump_json(indent=2), encoding="utf-8"
+        )
+        self.assertEqual([r["capsule_id"] for r in self.server.list_capsules()], [cap.capsule_id])
+        self.assertIsNotNone(self.server.get_capsule(cap.capsule_id))
+        (self.temp_dir / f"{cap.task_id}_{cap.capsule_id}.json").unlink()
+        self.assertEqual(self.server.list_capsules(), [])
+        self.assertEqual(self.server.get_status()["total_capsules"], 0)
+
+
+class _LiveServer:
+    def __init__(self, storage_dir: Path):
+        import uvicorn
+
+        app = create_storage_app(storage_server=CapsuleStorageServer(storage_dir=storage_dir))
+        self.server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
+
+    def start(self) -> int:
+        import time
+
+        self.thread.start()
+        for _ in range(100):
+            if self.server.started and self.server.servers and self.server.servers[0].sockets:
+                return self.server.servers[0].sockets[0].getsockname()[1]
+            time.sleep(0.05)
+        raise RuntimeError("live storage server did not start")
+
+    def stop(self):
+        self.server.should_exit = True
+        self.thread.join(timeout=5)
+
+
+class TestMultiServerFailover(unittest.TestCase):
+
+    def setUp(self):
+        reset_unreachable_cache()
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="agent_comms_test_failover_")).resolve()
+        self.live = _LiveServer(self.temp_dir / "srv")
+        port = self.live.start()
+        self.provider = StorageServerProvider(storage_url=f"http://127.0.0.1:1,http://127.0.0.1:{port}")
+        self.live_url = f"http://127.0.0.1:{port}"
+
+    def tearDown(self):
+        self.live.stop()
+        reset_unreachable_cache()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_failover_upload_download_list(self):
+        cap = create_sample_capsule("TASK-FAILOVER", "Failover")
+        uri = self.provider.upload(cap)
+        self.assertIn(self.live_url, uri)
+        self.assertEqual(self.provider.download(cap.capsule_id).capsule_id, cap.capsule_id)
+        self.assertEqual([r.capsule_id for r in self.provider.list_capsules()], [cap.capsule_id])
+        with self.assertRaises(FileNotFoundError):
+            self.provider.download("does-not-exist")
+
+    def test_all_down_raises(self):
+        reset_unreachable_cache()
+        p = StorageServerProvider(storage_url="http://127.0.0.1:1,http://127.0.0.1:2")
+        with self.assertRaises(RuntimeError):
+            p.upload(create_sample_capsule())
+
+
+class TestPendingSync(unittest.TestCase):
+
+    def setUp(self):
+        reset_unreachable_cache()
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="agent_comms_test_pending_")).resolve()
+        self.live = _LiveServer(self.temp_dir / "srv")
+        port = self.live.start()
+        self.store = CapsuleStore(base_dir=self.temp_dir / "capsules", storage_url=f"http://127.0.0.1:{port}")
+
+    def tearDown(self):
+        self.live.stop()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _save_in_sandbox(self, cap):
+        with mock.patch.dict(os.environ, {"CODEX_SANDBOX_NETWORK_DISABLED": "1"}):
+            self.store.save(cap, push_remote=True)
+
+    def test_sandbox_queues_then_flush_uploads(self):
+        cap = create_sample_capsule("TASK-PEND", "Pending")
+        self._save_in_sandbox(cap)
+        self.assertEqual(self.store._get_pending_sync(), [cap.capsule_id])
+        self.assertTrue(self.store.pending_sync_file.exists())
+        self.assertEqual(self.store.list_storage_capsules(), [])
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CODEX_SANDBOX_NETWORK_DISABLED", None)
+            os.environ.pop("CODEX_SANDBOX", None)
+            self.assertEqual(self.store.flush_pending_sync(), [cap.capsule_id])
+        self.assertFalse(self.store.pending_sync_file.exists())
+        self.assertEqual([r.capsule_id for r in self.store.list_storage_capsules()], [cap.capsule_id])
+
+    def test_list_capsules_flushes_pending(self):
+        cap = create_sample_capsule("TASK-PEND2", "Pending 2")
+        self._save_in_sandbox(cap)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CODEX_SANDBOX_NETWORK_DISABLED", None)
+            os.environ.pop("CODEX_SANDBOX", None)
+            self.store.list_capsules(include_remote=True)
+        self.assertEqual(self.store._get_pending_sync(), [])
+        self.assertEqual([r.capsule_id for r in self.store.list_storage_capsules()], [cap.capsule_id])
 
 
 class TestStorageRESTAPI(unittest.TestCase):

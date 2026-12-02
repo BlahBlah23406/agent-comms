@@ -37,51 +37,92 @@ class CapsuleStorageServer:
         self._memory_data: Dict[str, Dict[str, Any]] = {}
         # task_id -> list of capsule_ids
         self._task_index: Dict[str, List[str]] = {}
+        # filename -> mtime and filename -> capsule_id, for incremental disk syncing
+        self._file_mtimes: Dict[str, float] = {}
+        self._file_to_cid: Dict[str, str] = {}
 
         if self.storage_dir:
             self.reload_index()
+
+    def _index_file(self, json_path: Path) -> None:
+        """Reads and indexes a single capsule file (newest goes first in the task index)."""
+        stat = json_path.stat()
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        cid = data.get("capsule_id")
+        tid = data.get("task_id", "unknown")
+        if not cid:
+            stem = json_path.stem
+            cid = stem.split("_")[-1] if "_" in stem else stem
+
+        gen = data.get("generator") or {}
+        rec = {
+            "capsule_id": cid,
+            "task_id": tid,
+            "title": data.get("title") or tid,
+            "executive_summary": data.get("executive_summary") or "",
+            "created_at": data.get("created_at") or "",
+            "agent_name": gen.get("agent_name", "unknown"),
+            "machine_id": gen.get("machine_id", "unknown"),
+            "target_agent": data.get("target_agent"),
+            "file_name": json_path.name,
+            "size_bytes": stat.st_size,
+            "mtime": stat.st_mtime,
+        }
+        old = self._index.get(cid)
+        if old and old.get("task_id") in self._task_index:
+            self._task_index[old["task_id"]] = [c for c in self._task_index[old["task_id"]] if c != cid]
+        self._index[cid] = rec
+        ids = self._task_index.setdefault(tid, [])
+        if cid in ids:
+            ids.remove(cid)
+        ids.insert(0, cid)
+        self._file_mtimes[json_path.name] = stat.st_mtime
+        self._file_to_cid[json_path.name] = cid
 
     def reload_index(self):
         """Scans storage directory and indexes all existing capsules."""
         self._index.clear()
         self._task_index.clear()
+        self._file_mtimes.clear()
+        self._file_to_cid.clear()
         if not self.storage_dir:
             return
 
-        for json_path in sorted(self.storage_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        # Oldest first so each insert-at-front leaves the newest capsule first.
+        for json_path in sorted(self.storage_dir.glob("*.json"), key=lambda p: p.stat().st_mtime):
             try:
-                stat = json_path.stat()
-                data = json.loads(json_path.read_text(encoding="utf-8"))
-                cid = data.get("capsule_id")
-                tid = data.get("task_id", "unknown")
-                if not cid:
-                    stem = json_path.stem
-                    cid = stem.split("_")[-1] if "_" in stem else stem
-
-                title = data.get("title") or tid
-                summary = data.get("executive_summary") or ""
-                created_at = data.get("created_at") or ""
-                gen = data.get("generator") or {}
-
-                rec = {
-                    "capsule_id": cid,
-                    "task_id": tid,
-                    "title": title,
-                    "executive_summary": summary,
-                    "created_at": created_at,
-                    "agent_name": gen.get("agent_name", "unknown"),
-                    "machine_id": gen.get("machine_id", "unknown"),
-                    "target_agent": data.get("target_agent"),
-                    "file_name": json_path.name,
-                    "size_bytes": stat.st_size,
-                    "mtime": stat.st_mtime,
-                }
-                self._index[cid] = rec
-                self._task_index.setdefault(tid, []).append(cid)
+                self._index_file(json_path)
             except Exception as e:
                 logger.warning(f"Failed to index capsule file {json_path}: {e}")
 
         logger.info(f"Indexed {len(self._index)} capsules from {self.storage_dir}")
+
+    def sync_disk_index(self) -> None:
+        """Picks up capsule files added, changed, or removed on disk since the last scan."""
+        if not self.storage_dir:
+            return
+        try:
+            paths = {p.name: p for p in self.storage_dir.glob("*.json")}
+        except OSError:
+            return
+
+        for name, path in paths.items():
+            try:
+                mtime = path.stat().st_mtime
+                if name not in self._file_mtimes or mtime > self._file_mtimes[name]:
+                    self._index_file(path)
+            except Exception as e:
+                logger.debug(f"Could not index {path}: {e}")
+
+        for name in [n for n in self._file_mtimes if n not in paths]:
+            self._file_mtimes.pop(name, None)
+            cid = self._file_to_cid.pop(name, None)
+            rec = self._index.get(cid) if cid else None
+            if rec and rec.get("file_name") == name:
+                self._index.pop(cid, None)
+                tid = rec.get("task_id")
+                if tid in self._task_index:
+                    self._task_index[tid] = [c for c in self._task_index[tid] if c != cid]
 
     def store_capsule(self, raw_data: Dict[str, Any]) -> Dict[str, Any]:
         """Validates and persists a capsule to disk (or memory)."""
@@ -120,6 +161,8 @@ class CapsuleStorageServer:
             rec["file_name"] = json_path.name
             rec["size_bytes"] = stat.st_size
             rec["mtime"] = stat.st_mtime
+            self._file_mtimes[json_path.name] = stat.st_mtime
+            self._file_to_cid[json_path.name] = cid
         else:
             self._memory_data[cid] = capsule.model_dump()
             import time
@@ -134,6 +177,7 @@ class CapsuleStorageServer:
 
     def get_capsule(self, capsule_id_or_task_id: str) -> Optional[Dict[str, Any]]:
         """Finds and returns raw capsule data by capsule_id or task_id."""
+        self.sync_disk_index()
         cid = capsule_id_or_task_id
 
         if not self.storage_dir:
@@ -173,6 +217,7 @@ class CapsuleStorageServer:
 
     def get_briefing(self, capsule_id_or_task_id: str) -> Optional[str]:
         """Finds and returns markdown briefing content."""
+        self.sync_disk_index()
         capsule_data = self.get_capsule(capsule_id_or_task_id)
         if not capsule_data:
             return None
@@ -197,6 +242,7 @@ class CapsuleStorageServer:
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         """Returns indexed capsule records matching criteria, newest first."""
+        self.sync_disk_index()
         records = sorted(self._index.values(), key=lambda r: r.get("mtime", 0), reverse=True)
 
         if task_id:
@@ -242,11 +288,14 @@ class CapsuleStorageServer:
                 json_path.unlink()
             if md_path.exists():
                 md_path.unlink()
+            self._file_mtimes.pop(rec["file_name"], None)
+            self._file_to_cid.pop(rec["file_name"], None)
 
         return deleted
 
     def get_status(self) -> Dict[str, Any]:
         """Returns server and storage health statistics."""
+        self.sync_disk_index()
         total_size = sum(r.get("size_bytes", 0) for r in self._index.values())
         disk_free_mb = 0.0
         if self.storage_dir:

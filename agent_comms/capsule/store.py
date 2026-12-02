@@ -28,18 +28,76 @@ class CapsuleStore:
         base_dir: Optional[Path] = None,
         storage_url: Optional[str] = None,
     ):
+        default_base = (Path.home() / ".agent-comms" / "capsules").resolve()
         if base_dir is None:
-            self.base_dir = (Path.home() / ".agent-comms" / "capsules").resolve()
+            self.base_dir = default_base
         else:
             self.base_dir = Path(base_dir).resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        self._is_default_store = (base_dir is None or self.base_dir == default_base or storage_url is not None)
 
         self.storage_url = (
             storage_url
             or os.environ.get("AGENT_COMMS_STORAGE_URL")
+            or config_manager.get("storage_server_urls")
             or config_manager.get("storage_server_url")
             or config_manager.get("default_relay_url")
         )
+        if isinstance(self.storage_url, (list, tuple)):
+            self.storage_url = ",".join(str(u) for u in self.storage_url)
+        self.pending_sync_file = self.base_dir.parent / "pending_sync.json"
+
+    # --- Pending sync queue (capsules saved where the network was unavailable) ---
+
+    @staticmethod
+    def _in_network_sandbox() -> bool:
+        return os.environ.get("CODEX_SANDBOX_NETWORK_DISABLED") == "1" or bool(os.environ.get("CODEX_SANDBOX"))
+
+    def _get_pending_sync(self) -> List[str]:
+        try:
+            data = json.loads(self.pending_sync_file.read_text(encoding="utf-8"))
+            return [str(c) for c in data] if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _write_pending_sync(self, ids: List[str]) -> None:
+        try:
+            if ids:
+                self.pending_sync_file.write_text(json.dumps(ids, indent=2), encoding="utf-8")
+            elif self.pending_sync_file.exists():
+                self.pending_sync_file.unlink()
+        except OSError as e:
+            logger.debug(f"Could not update pending sync queue: {e}")
+
+    def _mark_pending_sync(self, capsule_id: str) -> None:
+        ids = self._get_pending_sync()
+        if capsule_id not in ids:
+            ids.append(capsule_id)
+            self._write_pending_sync(ids)
+
+    def _clear_pending_sync(self, capsule_id: str) -> None:
+        ids = self._get_pending_sync()
+        if capsule_id in ids:
+            self._write_pending_sync([c for c in ids if c != capsule_id])
+
+    def flush_pending_sync(self) -> List[str]:
+        """Uploads queued capsules; returns the IDs that were pushed. No-op inside a network sandbox."""
+        if not self.storage_url or self._in_network_sandbox():
+            return []
+        flushed: List[str] = []
+        for cid in self._get_pending_sync():
+            capsule = self.load_by_id(cid, fetch_remote=False)
+            if capsule is None:
+                self._clear_pending_sync(cid)  # capsule is gone locally; nothing to push
+                continue
+            try:
+                StorageServerProvider(storage_url=self.storage_url).upload(capsule)
+            except Exception as e:
+                logger.debug(f"Pending sync of {cid} failed, keeping queued: {e}")
+                break  # server likely down; don't wait on every remaining capsule
+            self._clear_pending_sync(cid)
+            flushed.append(cid)
+        return flushed
 
     def save(
         self,
@@ -61,12 +119,27 @@ class CapsuleStore:
         md_path.write_text(capsule.to_briefing_markdown(), encoding="utf-8")
 
         # Auto-sync to unified storage server if requested or configured
-        should_sync = push_remote if push_remote is not None else bool(config_manager.get("auto_sync_storage"))
+        should_sync = push_remote if push_remote is not None else (
+            bool(config_manager.get("auto_sync_storage")) and self._is_default_store
+        )
         if should_sync and self.storage_url:
-            try:
-                self.push_to_storage(capsule)
-            except Exception as e:
-                logger.warning(f"Could not auto-sync capsule {capsule.capsule_id} to storage server: {e}")
+            if self._in_network_sandbox():
+                self._mark_pending_sync(capsule.capsule_id)
+                logger.debug(f"Capsule {capsule.capsule_id} sync queued until outside the sandbox")
+            else:
+                try:
+                    self.push_to_storage(capsule)
+                    self._clear_pending_sync(capsule.capsule_id)
+                    try:
+                        self.flush_pending_sync()
+                    except Exception:
+                        pass
+                except Exception as e:
+                    self._mark_pending_sync(capsule.capsule_id)
+                    if "Operation not permitted" in str(e) or "[Errno 1]" in str(e):
+                        logger.debug(f"Capsule {capsule.capsule_id} sync queued (sandbox network restricted): {e}")
+                    else:
+                        logger.warning(f"Could not auto-sync capsule {capsule.capsule_id} to storage server: {e}")
 
         return json_path
 
@@ -109,6 +182,12 @@ class CapsuleStore:
         Lists capsules stored locally. If include_remote is True, merges
         with available capsules from the unified storage server.
         """
+        if include_remote and self.storage_url and not self._in_network_sandbox():
+            try:
+                self.flush_pending_sync()
+            except Exception as e:
+                logger.debug(f"Pending sync flush failed: {e}")
+
         local_caps: Dict[str, ContextCapsule] = {}
         for path in sorted(self.base_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
             try:
@@ -150,6 +229,11 @@ class CapsuleStore:
 
         provider = StorageServerProvider(storage_url=self.storage_url)
         location = provider.upload(capsule)
+        self._clear_pending_sync(capsule.capsule_id)
+        try:
+            self.flush_pending_sync()
+        except Exception:
+            pass
         logger.info(f"Capsule '{capsule.capsule_id}' pushed to unified storage server: {location}")
         return location
 
@@ -182,6 +266,12 @@ class CapsuleStore:
         """
         pushed: List[str] = []
         pulled: List[str] = []
+
+        if direction in ("both", "push") and self.storage_url and not self._in_network_sandbox():
+            try:
+                self.flush_pending_sync()
+            except Exception as e:
+                logger.debug(f"Pending sync flush failed: {e}")
 
         provider = StorageServerProvider(storage_url=self.storage_url)
         remote_records = {r.capsule_id: r for r in provider.list_capsules()}
