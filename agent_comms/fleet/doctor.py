@@ -297,7 +297,7 @@ def probe_slot(slot: str, cwd: Optional[str] = None, timeout: int = PROBE_TIMEOU
 
     combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
     if res.returncode == runner.BUSY_EXIT or combined.startswith("BUSY:"):
-        return {"ok": False, "error": combined.splitlines()[0][:200]}
+        return {"ok": False, "busy": True, "error": combined.splitlines()[0][:200]}
     broken = runner.broken_reason(combined[-6000:], slot, failed=res.returncode != 0)
     if broken:
         return {"ok": False, "error": broken}
@@ -468,6 +468,9 @@ def evaluate_machine(
         for agent_name, pres in probes.items():
             if pres.get("ok"):
                 items.append(_item("OK", f"probe {agent_name}", f'answered "{pres.get("reply", "OK")}"'))
+            elif pres.get("busy"):
+                # The machine turned the probe down; that says nothing about the agent itself.
+                items.append(_item("NOTE", f"probe {agent_name}", f"not tested, machine busy ({pres.get('error')})"))
             else:
                 items.append(_item(
                     "PROBLEM", f"probe {agent_name}", pres.get("error") or "probe failed",
@@ -558,10 +561,19 @@ def run_fleet_doctor(probe: bool = False, timeout: int = REMOTE_TIMEOUT) -> List
                     if info.get("found"):
                         slots_to_probe.append((host["name"], a, f"{a}@{host['name']}"))
         if slots_to_probe:
-            with ThreadPoolExecutor(max_workers=min(12, len(slots_to_probe))) as pool:
-                futs = [(mkey, a, pool.submit(probe_slot, slot)) for mkey, a, slot in slots_to_probe]
-                for mkey, a, fut in futs:
-                    probe_map.setdefault(mkey, {})[a] = fut.result()
+            # Machines in parallel, but one probe at a time per machine: probing every agent at once
+            # makes a small machine turn its own probes down as busy.
+            by_machine: Dict[str, List[tuple]] = {}
+            for mkey, a, slot in slots_to_probe:
+                by_machine.setdefault(mkey, []).append((a, slot))
+
+            def probe_machine(items):
+                return {a: probe_slot(slot) for a, slot in items}
+
+            with ThreadPoolExecutor(max_workers=len(by_machine)) as pool:
+                futs = {mkey: pool.submit(probe_machine, items) for mkey, items in by_machine.items()}
+                for mkey, fut in futs.items():
+                    probe_map[mkey] = fut.result()
 
     reports: List[Dict[str, Any]] = [
         evaluate_machine(
