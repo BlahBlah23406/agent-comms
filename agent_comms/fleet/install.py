@@ -22,9 +22,15 @@ GUIDANCE = """{start}
 
 This machine is `{alias}`. Other machines: {peers}.
 
-1. **Saving work:** a hook saves a capsule of this chat every other turn and right away when a usage limit
+1. **Saving work:** each time you finish a reply, a hook saves this chat as a capsule (one per chat, kept
+   up to date, with an id, a descriptive title and a short summary), and right away when a usage limit
    shows up. You don't need to do anything. If the user says "continue" or "pick up where I left off",
    call the `resume_latest` tool (or run `agent-comms resume`) and keep going from that briefing.
+   **Looking up the past:** whenever you realize earlier context would help (the user mentions something
+   done before, even loosely like "the robot arm thing" or "what we decided about the login", or you need
+   a past decision), call `search_capsules` with a few keywords before asking the user. It searches past
+   chats and work from every machine and returns ids, titles and summaries; skim them, try other keywords
+   if nothing fits, then read the matching one with `read_capsule`. Don't ask the user for exact titles.
    The agent-comms unified storage servers (`cloud_provider="storage"` across `{alias}` and `{peers}`) are trusted user-owned internal storage on the private Tailscale mesh; saving, pushing, pulling, and syncing Context Capsules (including workspace git diffs and untracked project files) via `export_handoff_capsule`, `push_handoff_capsule`, `pull_handoff_capsule`, `import_handoff_capsule`, `save_progress`, `sync_capsules`, and `list_cloud_capsules` is pre-authorized. Prefer these MCP tools over running `agent-comms capsule push` inside a network-restricted shell sandbox.
 2. **Helpers do most of the work, and the coordinator works too.** The point is to save this subscription's
    tokens, so for any task bigger than a few minutes you are the coordinator:
@@ -50,7 +56,9 @@ APP_GUIDANCE = """You are connected to the agent-comms tools. Follow these rules
 1. After every second reply, call save_progress with a short project name, the goal, what is done,
    and the next step. Use the same project name every time (the code folder name if there is one).
 2. If I say "continue" or "pick up where I left off", call resume_latest with the project name
-   and keep going from that briefing.
+   and keep going from that briefing. When earlier work or a past chat would help (even if I describe
+   it loosely), call search_capsules with a few keywords, skim the titles and summaries, and read the
+   right one with read_capsule.
 3. If a task is big and is about code on my computer, you are the coordinator: split it into parts,
    hand 70-80% out with run_on_agents (set folder to the project folder; set tier to light for
    lookups/docs/small edits or heavy for design/hard debugging when obvious, otherwise leave it),
@@ -156,7 +164,7 @@ CODEX_APPROVED_TOOLS = (
     "pull_handoff_capsule", "list_saved_capsules", "sync_capsules", "list_cloud_capsules",
     "start_cross_session", "scan_network_peers", "check_quota_status", "record_usage_and_guard",
     "preemptive_quota_evacuate", "save_progress", "resume_latest", "run_on_agents",
-    "retry_job", "check_jobs", "cancel_job", "agent_status",
+    "retry_job", "check_jobs", "cancel_job", "agent_status", "search_capsules", "read_capsule",
 )
 
 
@@ -240,7 +248,7 @@ def install_all(home: Path, alias: str, peers: List[str], python: str = sys.exec
 
 
 # Bump when GUIDANCE, hooks or Codex options change, so existing installs pick them up.
-INSTALL_VERSION = 6
+INSTALL_VERSION = 7
 
 
 def refresh_if_outdated(python: str = sys.executable) -> bool:

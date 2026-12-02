@@ -107,6 +107,20 @@ def handle_capsule_unpack(args):
     print("=" * 60)
 
 
+def handle_capsule_search(args):
+    from agent_comms.capsule.search import search_capsules
+    hits = search_capsules(" ".join(args.query), args.limit)
+    if args.json:
+        print(json.dumps(hits, indent=2))
+        return
+    if not hits:
+        print("No matching capsules.")
+    for hit in hits:
+        print(f"{hit['capsule_id']}  {hit['created_at'][:10]}  {hit['title']}")
+        for line in hit["summary"].splitlines():
+            print(f"    {line}")
+
+
 def handle_capsule_list(args):
     store = CapsuleStore(base_dir=Path(args.store) if args.store else None)
     include_remote = getattr(args, "remote", False)
@@ -1302,6 +1316,12 @@ def main():
     clist_p.set_defaults(func=handle_capsule_cloud_list)
 
     # list
+    search_p = capsule_subs.add_parser("search", help="Search past work on every machine")
+    search_p.add_argument("query", nargs="*")
+    search_p.add_argument("--limit", type=int, default=8)
+    search_p.add_argument("--json", action="store_true")
+    search_p.set_defaults(func=handle_capsule_search)
+
     list_p = capsule_subs.add_parser("list", help="List locally stored capsules")
     list_p.add_argument("--store", help="Custom capsule store directory")
     list_p.set_defaults(func=handle_capsule_list)

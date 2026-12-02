@@ -40,9 +40,17 @@ agent-comms config set auto_sync_storage true
 
 ## Switching Agents (Autosave)
 
-After setup, a hook saves a capsule of your chat every 2 turns. During long turns, a hook runs after each tool call and saves every 10 minutes in the background. It also saves right away when Codex reaches 90% of its 5-hour or weekly limit, when Claude Code shows its usage-limit grace warning, or when any agent shows a usage-limit message. To change the Codex threshold, run `agent-comms config set save_at_percent 85`.
+After setup, a hook saves your chat as a capsule every time the agent finishes a reply. Each chat is one capsule, kept up to date, with an id, a descriptive title (for example `RobotArm_Dashboard: fix joint mapping in 3D arm view`) and a short summary. The title and summary are written right away from the chat, then improved in the background by a cheap model (the light tier of agy, Codex or Claude, on the 1st, 3rd, 8th and then every 10th turn). Turn that off with `agent-comms config set capsule_titler off`. The newest 40 chats per folder are kept locally (`autosave_keep`); the storage servers keep all of them. During long turns, a hook runs after each tool call and saves every 10 minutes in the background. It also saves right away when Codex reaches 90% of its 5-hour or weekly limit, when Claude Code shows its usage-limit grace warning, or when any agent shows a usage-limit message. To change the Codex threshold, run `agent-comms config set save_at_percent 85`.
 
 Codex asks you to trust new hooks once; open `codex` and approve the agent-comms hooks or they won't run.
+
+### Finding past chats
+
+Any agent can search past chats and work from every machine with the `search_capsules` MCP tool, and read one with `read_capsule`. The installed instructions tell agents to do this on their own whenever earlier context would help, so you can describe things loosely ("the robot arm thing from last week") instead of remembering titles. From a terminal:
+
+```bash
+agent-comms capsule search robot arm
+```
 
 To pick up where you left off in any agent, just say `continue` (which calls the `resume_latest` MCP tool) or run:
 ```bash

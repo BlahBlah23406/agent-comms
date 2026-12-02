@@ -20,6 +20,11 @@ class CloudCapsuleRecord(BaseModel):
     created_at: str
     title: Optional[str] = None
     summary: Optional[str] = None
+    executive_summary: str = ""
+    goal: str = ""
+    folder: Optional[str] = None
+    machine: Optional[str] = None
+    source: Optional[str] = None
     provider: str
     location: str  # URL, S3 URI, Gist ID, or path
     size_bytes: Optional[int] = None

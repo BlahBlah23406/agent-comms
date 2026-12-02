@@ -59,6 +59,9 @@ class CapsuleStorageServer:
             "capsule_id": cid,
             "task_id": tid,
             "title": data.get("title") or tid,
+            "summary": data.get("summary") or "",
+            "goal": (data.get("task_graph") or {}).get("goal", ""),
+            "folder": (data.get("workspace") or {}).get("repo_root"),
             "executive_summary": data.get("executive_summary") or "",
             "created_at": data.get("created_at") or "",
             "agent_name": gen.get("agent_name", "unknown"),
@@ -134,6 +137,9 @@ class CapsuleStorageServer:
             "capsule_id": cid,
             "task_id": tid,
             "title": capsule.title or tid,
+            "summary": capsule.summary,
+            "goal": capsule.task_graph.goal,
+            "folder": capsule.workspace.repo_root,
             "executive_summary": capsule.executive_summary or "",
             "created_at": capsule.created_at,
             "agent_name": capsule.generator.agent_name,
@@ -151,7 +157,9 @@ class CapsuleStorageServer:
             tmp_json = json_path.with_suffix(".json.tmp")
             tmp_md = md_path.with_suffix(".md.tmp")
 
-            tmp_json.write_text(capsule.model_dump_json(indent=2), encoding="utf-8")
+            # Store what was sent, not a re-dump: a server running older code would drop fields it
+            # doesn't know yet (and this folder can be the sender's own local store).
+            tmp_json.write_text(json.dumps(raw_data, indent=2, ensure_ascii=False), encoding="utf-8")
             tmp_md.write_text(capsule.to_briefing_markdown(), encoding="utf-8")
 
             tmp_json.replace(json_path)
@@ -164,7 +172,7 @@ class CapsuleStorageServer:
             self._file_mtimes[json_path.name] = stat.st_mtime
             self._file_to_cid[json_path.name] = cid
         else:
-            self._memory_data[cid] = capsule.model_dump()
+            self._memory_data[cid] = {**capsule.model_dump(), **raw_data}
             import time
             rec["mtime"] = time.time()
 
@@ -239,7 +247,7 @@ class CapsuleStorageServer:
         query: Optional[str] = None,
         task_id: Optional[str] = None,
         target_agent: Optional[str] = None,
-        limit: int = 100,
+        limit: Optional[int] = 100,
     ) -> List[Dict[str, Any]]:
         """Returns indexed capsule records matching criteria, newest first."""
         self.sync_disk_index()
@@ -258,6 +266,7 @@ class CapsuleStorageServer:
                 if q in r.get("capsule_id", "").lower()
                 or q in r.get("task_id", "").lower()
                 or q in r.get("title", "").lower()
+                or q in r.get("summary", "").lower()
                 or q in r.get("executive_summary", "").lower()
             ]
 
@@ -347,9 +356,10 @@ def create_storage_app(
         q: Optional[str] = Query(None, description="Search term across title, summary, or IDs"),
         task_id: Optional[str] = Query(None, description="Filter by task ID"),
         target_agent: Optional[str] = Query(None, description="Filter by target agent name"),
+        all_records: bool = False,
         limit: int = Query(100, ge=1, le=500),
     ):
-        return app.state.storage.list_capsules(query=q, task_id=task_id, target_agent=target_agent, limit=limit)
+        return app.state.storage.list_capsules(query=q, task_id=task_id, target_agent=target_agent, limit=None if all_records else limit)
 
     @app.post("/capsules")
     async def upload_capsule(capsule: Dict[str, Any]):

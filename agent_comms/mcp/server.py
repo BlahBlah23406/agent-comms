@@ -125,6 +125,22 @@ class AgentCommsMCPServer:
                 },
             },
             {
+                "name": "search_capsules",
+                "description": 'Search past work and past chats saved by agent-comms on every machine (capsules). Use it whenever you realize earlier context would help: the user refers to something done before ("the thing we did last week", "that robot arm fix"), or you need a past decision. Returns id, title and a short summary per match; then call import_handoff_capsule / pull_handoff_capsule (or get the briefing) with the id to read the full capsule.',
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 8},
+                                   "folder": {"type": "string"}},
+                    "required": ["query"],
+                },
+            },
+            {
+                "name": "read_capsule",
+                "description": "Read a local or remote capsule's Markdown briefing by capsule ID.",
+                "inputSchema": {"type": "object", "properties": {"capsule_id": {"type": "string"}},
+                                "required": ["capsule_id"]},
+            },
+            {
                 "name": "list_saved_capsules",
                 "description": "Lists all available Context Capsules in the local store and fleet-wide unified storage server.",
                 "inputSchema": {
@@ -413,6 +429,16 @@ class AgentCommsMCPServer:
             except Exception as e:
                 return json.dumps({"error": f"Pull failed: {e}"}, indent=2)
 
+        elif name == "search_capsules":
+            from agent_comms.capsule.search import search_capsules
+            hits = await asyncio.to_thread(search_capsules, arguments["query"], arguments.get("limit", 8),
+                                           arguments.get("folder"), self.store)
+            return json.dumps(hits, indent=2)
+
+        elif name == "read_capsule":
+            from agent_comms.capsule.search import read_capsule
+            return await asyncio.to_thread(read_capsule, arguments["capsule_id"], self.store)
+
         elif name == "list_saved_capsules":
             include_remote = arguments.get("include_remote", True)
             caps = self.store.list_capsules(include_remote=include_remote)
@@ -423,7 +449,7 @@ class AgentCommsMCPServer:
                     "title": c.title,
                     "created_at": c.created_at,
                     "origin": f"{c.generator.agent_name}@{c.generator.machine_id}",
-                    "summary": c.executive_summary,
+                    "summary": c.summary or c.executive_summary,
                 }
                 for c in caps
             ], indent=2)

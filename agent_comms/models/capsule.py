@@ -77,6 +77,7 @@ class ContextCapsule(BaseModel):
     capsule_id: str = Field(default_factory=lambda: f"capsule-{uuid.uuid4().hex[:12]}")
     task_id: str = Field(..., description="Identifier for the task or issue")
     title: str = Field(..., description="Descriptive title of the work unit")
+    summary: str = Field("", description="2-4 sentence plain summary of what this conversation/work is about and where it stands; for quick skimming in search results")
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     generator: AgentMetadata = Field(..., description="Metadata of the originating agent & machine")
     target_agent: Optional[str] = Field(None, description="Optional intended recipient or None for broadcast")
@@ -96,6 +97,7 @@ class ContextCapsule(BaseModel):
             f"# Context Capsule Handover: {self.title}",
             f"- **Task ID:** `{self.task_id}`",
             f"- **Capsule ID:** `{self.capsule_id}`",
+            *([f"- **Summary:** {self.summary}"] if self.summary else []),
             f"- **Origin:** Agent `{self.generator.agent_name}` on `{self.generator.machine_id}` ({self.generator.os_name})",
             f"- **Timestamp:** {self.created_at}",
             "",

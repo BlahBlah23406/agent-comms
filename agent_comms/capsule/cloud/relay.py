@@ -19,6 +19,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from agent_comms.capsule.cloud.base import BaseCloudProvider, CloudCapsuleRecord
+from agent_comms.capsule.search_metadata import timestamp
 from agent_comms.config import config_manager
 from agent_comms.models.capsule import ContextCapsule
 
@@ -212,8 +213,8 @@ class RelayCloudProvider(BaseCloudProvider):
         cap = self.download(cid)
         return cap.to_briefing_markdown()
 
-    def list_capsules(self, query: Optional[str] = None, task_id: Optional[str] = None) -> List[CloudCapsuleRecord]:
-        params = {}
+    def list_capsules(self, query: Optional[str] = None, task_id: Optional[str] = None, *, all_records: bool = False) -> List[CloudCapsuleRecord]:
+        params = {"all_records": "true", "limit": "500"} if all_records else {}
         if query:
             params["q"] = query
         if task_id:
@@ -222,7 +223,10 @@ class RelayCloudProvider(BaseCloudProvider):
 
         merged: Dict[str, CloudCapsuleRecord] = {}
         for base_url in self._ordered_urls():
-            if not self._can_connect(base_url):
+            if all_records and len(self.base_urls) == 1:
+                if not _tcp_reachable(base_url):
+                    continue
+            elif not self._can_connect(base_url):
                 continue
             req = urllib.request.Request(
                 f"{base_url}/capsules{query_str}", headers={"User-Agent": "agent-comms/1.1"}, method="GET"
@@ -237,15 +241,22 @@ class RelayCloudProvider(BaseCloudProvider):
                 continue
             _UNREACHABLE_UNTIL.pop(base_url, None)
             for item in items:
-                cid = item.get("capsule_id", "unknown")
-                if cid in merged:
+                if not isinstance(item, dict) or not item.get("capsule_id"):
+                    continue
+                cid = item["capsule_id"]
+                if cid in merged and timestamp(merged[cid].created_at) >= timestamp(item.get("created_at")):
                     continue
                 merged[cid] = CloudCapsuleRecord(
                     capsule_id=cid,
                     task_id=item.get("task_id", "unknown"),
                     created_at=item.get("created_at", ""),
                     title=item.get("title"),
-                    summary=item.get("executive_summary", ""),
+                    summary=item.get("summary") or item.get("executive_summary") or "",
+                    executive_summary=item.get("executive_summary") or "",
+                    goal=item.get("goal") or "",
+                    folder=item.get("folder"),
+                    machine=item.get("machine_id"),
+                    source=base_url,
                     provider=self.name,
                     location=self._location(base_url, cid),
                     size_bytes=item.get("size_bytes"),
