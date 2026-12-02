@@ -75,7 +75,7 @@ Each helper task gets a routing tier — `light`, `standard`, or `heavy` — gue
 | :--- | :--- | :--- | :--- |
 | **claude** | `haiku` | `sonnet` | `opus` |
 | **codex** | `gpt-6-luna` | `gpt-6.2-sol` | `gpt-6.2-astra` |
-| **agy** | `gemini-3.8-flash-medium` | `gemini-4-argon-medium` | `gemini-4-neon-high` |
+| **agy** | `gemini-4-hydrogen-medium` | `gemini-4-carbon-medium` | `gemini-4-neon-high` |
 | **gemini** | *(CLI default)* | *(CLI default)* | *(CLI default)* |
 | **ollama** | *(CLI default)* | *(CLI default)* | *(CLI default)* |
 

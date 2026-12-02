@@ -43,15 +43,82 @@ def _git(folder: Path, *args: str, check: bool = False) -> subprocess.CompletedP
     )
 
 
-def _run(cmd: list, cwd: Path, timeout: int, extra_env: Optional[Dict[str, str]] = None) -> tuple[str, int]:
+def _hydrate_windows_env(env: Dict[str, str]) -> None:
+    """SSH sessions on Windows don't get the user's HKCU environment (tokens, API keys)."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            index = 0
+            while True:
+                try:
+                    name, value, _ = winreg.EnumValue(key, index)
+                except OSError:
+                    break
+                index += 1
+                if (name == "CLAUDE_CODE_OAUTH_TOKEN" or name.startswith(("ANTHROPIC_", "OPENAI_", "GEMINI_", "GOOGLE_", "AGY_"))) \
+                        and name not in env and isinstance(value, str):
+                    env[name] = value
+    except Exception:
+        pass
+
+
+def _cancelled(job_id: Optional[str]) -> bool:
+    return bool(job_id) and (config_manager.config_dir / "jobs" / f"{job_id}.cancelled").exists()
+
+
+def _kill_proc(proc: subprocess.Popen) -> None:
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+        else:
+            try:
+                os.killpg(proc.pid, 9)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+
+
+def _run(cmd: list, cwd: Path, timeout: int, extra_env: Optional[Dict[str, str]] = None,
+         job_id: Optional[str] = None) -> tuple[str, int]:
     cmd = [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
     env = {**os.environ, "AGENT_COMMS_HELPER": "1", **(extra_env or {})}
+    if sys.platform == "win32":
+        _hydrate_windows_env(env)
+        # SSH sessions can't read Credential Manager, so agy keeps its login in a file instead
+        # (~/.gemini/antigravity-cli/antigravity-oauth-token), shared with the desktop when the
+        # same variable is set for the user.
+        env.setdefault("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+        # The console code page (cp1252) can't print every character a helper writes.
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:
-        try:
-            code = subprocess.run(cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
-                                  stdin=subprocess.DEVNULL, timeout=timeout, env=env).returncode
-        except subprocess.TimeoutExpired:
-            code = -1
+        proc = subprocess.Popen(cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, env=env,
+                                start_new_session=(sys.platform != "win32"))
+        deadline = time.monotonic() + timeout
+        code = -1
+        while True:
+            polled = proc.poll()
+            if polled is not None:
+                code = polled
+                break
+            if _cancelled(job_id):
+                _kill_proc(proc)
+                break
+            if time.monotonic() >= deadline:
+                _kill_proc(proc)
+                code = -1
+                break
+            time.sleep(0.5)
         out.seek(0)
         return out.read(), code
 
@@ -136,6 +203,13 @@ def _clean_stale_trees(folder: Optional[Path] = None):
 
 def run(encoded: str) -> int:
     spec = json.loads(base64.b64decode(encoded).decode("utf-8"))
+    if sys.platform == "win32":
+        # The sender reads UTF-8; a cp1252 console would crash on the first unusual character.
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError):
+                pass
     if spec.get("snapshot"):
         spec["snapshot_data"] = sys.stdin.read().strip()
     from agent_comms.fleet.runner import _Lock
@@ -219,7 +293,8 @@ def _run_here(spec: Dict[str, Any]) -> int:
     try:
         before = _git(folder, "status", "--porcelain").stdout if tree else ""
         extra_env = {"AGENT_COMMS_THROWAWAY": "1"} if tree else None
-        output, code = _run(cmd, workdir, int(spec.get("timeout") or 1800), extra_env=extra_env)
+        output, code = _run(cmd, workdir, int(spec.get("timeout") or 1800), extra_env=extra_env,
+                              job_id=spec.get("job_id"))
         if tree:
             print("(note: this helper worked in a throwaway copy without installed dependencies, build outputs or .env files; only source changes come back)")
         print(output)

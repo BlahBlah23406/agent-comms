@@ -25,7 +25,7 @@ COST = {"light": 0.25, "standard": 0.6, "heavy": 1.0}
 DEFAULT_MODELS: Dict[str, Dict[str, str]] = {
     "claude": {"light": "haiku", "standard": "sonnet", "heavy": "opus"},
     "codex": {"light": "gpt-6-luna", "standard": "gpt-6.2-sol", "heavy": "gpt-6.2-astra"},
-    "agy": {"light": "gemini-3.8-flash-medium", "standard": "gemini-4-argon-medium", "heavy": "gemini-4-neon-high"},
+    "agy": {"light": "gemini-4-hydrogen-medium", "standard": "gemini-4-carbon-medium", "heavy": "gemini-4-neon-high"},
     "gemini": {"light": "", "standard": "", "heavy": ""},
     "ollama": {"light": "", "standard": "", "heavy": ""},
 }

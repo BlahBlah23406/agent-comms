@@ -186,8 +186,9 @@ def handle_capsule_cloud_list(args):
 
 
 def handle_relay_server(args):
-    storage_dir = Path(args.storage_dir) if getattr(args, "storage_dir", None) else None
-    print(f"[+] Starting AHRP Relay Server on {args.host}:{args.port} (Storage: {storage_dir or 'Default'})...")
+    default_dir = (Path.home() / ".agent-comms" / "capsules").resolve()
+    storage_dir = Path(args.storage_dir).resolve() if getattr(args, "storage_dir", None) else default_dir
+    print(f"[+] Starting AHRP Relay Server on {args.host}:{args.port} (Storage: {storage_dir})...")
     app = create_app(storage_dir=storage_dir)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info", ws_max_size=32 * 1024 * 1024)
 
@@ -195,7 +196,8 @@ def handle_relay_server(args):
 def handle_storage_server(args):
     from agent_comms.capsule.server import CapsuleStorageServer, create_storage_app
     print(f"[+] Starting Unified Capsule Storage Server on {args.host}:{args.port}...")
-    storage_dir = Path(args.dir) if args.dir else None
+    default_dir = (Path.home() / ".agent-comms" / "capsules").resolve()
+    storage_dir = Path(args.dir).resolve() if args.dir else default_dir
     server = CapsuleStorageServer(storage_dir=storage_dir)
     app = create_storage_app(storage_server=server)
     print(f"[+] Persistent storage directory: {server.storage_dir}")
@@ -1227,6 +1229,25 @@ def handle_fleet_show(args):
             print(f"  {agent}  {'  '.join(models)}")
 
 
+def handle_fleet_doctor(args):
+    from agent_comms.fleet import doctor
+
+    if args.local:
+        agents = [a.strip() for a in args.agents.split(",") if a.strip()] if args.agents else None
+        data = doctor.collect_local(agents=agents)
+        if args.json:
+            print(json.dumps(data))
+            return
+        report = doctor.evaluate_local_only(data, probe=args.probe)
+        print(doctor.format_report([report]))
+        return
+    reports = doctor.run_fleet_doctor(probe=args.probe)
+    if args.json:
+        print(json.dumps(reports, indent=2))
+        return
+    print(doctor.format_report(reports))
+
+
 def main():
     parser = argparse.ArgumentParser(prog="agent-comms", description="Agent Communication & Handover Protocol Suite")
     subparsers = parser.add_subparsers(dest="command")
@@ -1549,6 +1570,12 @@ def main():
     fh_model.add_argument("--host", help="Apply the override to this host")
     fh_model.set_defaults(func=handle_fleet_model)
     fleet_subs.add_parser("show", help="Show machine weights and effective models").set_defaults(func=handle_fleet_show)
+    fh_doctor = fleet_subs.add_parser("doctor", help="Verify setup and health of this machine and all fleet hosts")
+    fh_doctor.add_argument("--local", action="store_true", help="Check only this machine")
+    fh_doctor.add_argument("--json", action="store_true", help="Output raw JSON")
+    fh_doctor.add_argument("--probe", action="store_true", help="Also run a tiny test prompt through each agent")
+    fh_doctor.add_argument("--agents", help=argparse.SUPPRESS)
+    fh_doctor.set_defaults(func=handle_fleet_doctor)
 
     # --- MCP Subcommand ---
     mcp_p = subparsers.add_parser("mcp", help="Run Model Context Protocol stdio server")

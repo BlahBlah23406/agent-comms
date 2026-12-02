@@ -79,14 +79,16 @@ BROKEN_PATTERNS = {
     # Codex sometimes only reports these in its own words, and it echoes the task, so they count
     # only when the CLI also failed.
     "sandbox_prose": re.compile(r"bwrap: setting up uid map|local command runner timed out before starting a process"),
-    # Anchor login errors so a helper's summary about authentication doesn't match.
+    # Anchor generic login errors so a helper's summary about authentication doesn't match.
     "oauth_refresh": re.compile(
         r"^(?:error:[ \t]*)?(?:Failed to authenticate|OAuth session expired)\b",
         re.I | re.M,
     ),
     "login": re.compile(
         r"^(?:error:[ \t]*)?(?:Waiting for authentication \(timeout|Please run /login"
-        r"|Not logged in|Invalid API key|authentication (?:failed or )?timed out)\b",
+        r"|Not logged in|Invalid API key|authentication (?:failed or )?timed out)\b"
+        r"|^[ \t]*:[ \t]*auth timed out[ \t\r]*$"
+        r"|\b(?:You are not logged into Antigravity|Print mode: auth timed out)\b",
         re.I | re.M,
     ),
 }
@@ -430,7 +432,7 @@ def _same_folder(cwd: str) -> str:
         return "~"
 
 
-def build_command(slot: str, prompt: str, cwd: str, capsule_id: Optional[str] = None, snapshot: bool = False, model: Optional[str] = None) -> List[str]:
+def build_command(slot: str, prompt: str, cwd: str, capsule_id: Optional[str] = None, snapshot: bool = False, model: Optional[str] = None, job_id: Optional[str] = None) -> List[str]:
     agent, _, host_name = slot.partition("@")
     host = _host(host_name) if host_name else {}
     full = (
@@ -445,13 +447,16 @@ def build_command(slot: str, prompt: str, cwd: str, capsule_id: Optional[str] = 
     cmd[1:1] = routing.model_args(agent, model)
     if not host_name:
         return [_which(cmd[0]) or cmd[0], *cmd[1:]]
-    spec = remote.encode({
+    spec_dict = {
         "cmd": cmd,
         "folder": host.get("dir") or _same_folder(cwd),
         "capsule": capsule_id,
         "snapshot": snapshot,
         "timeout": int(config_manager.get("fleet_timeout") or 1800),
-    })
+    }
+    if job_id:
+        spec_dict["job_id"] = job_id
+    spec = remote.encode(spec_dict)
     if host.get("shell") == "powershell":
         # PowerShell turns a native exit code into 1 unless it is passed on.
         remote_cmd = f"agent-comms remote-run {spec}; exit $LASTEXITCODE"
@@ -745,8 +750,12 @@ def work(job_id: str):
             snap = remote.snapshot(Path(job["cwd"]))
         try:
             with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:
+                try:
+                    argv = build_command(slot, prompt, job["cwd"], capsule_id, snapshot=bool(snap), model=model, job_id=job["id"])
+                except TypeError:  # a build_command replacement that predates job_id
+                    argv = build_command(slot, prompt, job["cwd"], capsule_id, snapshot=bool(snap), model=model)
                 code = subprocess.run(
-                    build_command(slot, prompt, job["cwd"], capsule_id, snapshot=bool(snap), model=model),
+                    argv,
                     cwd=job["cwd"],
                     stdout=out,
                     stderr=subprocess.STDOUT,
@@ -907,9 +916,20 @@ def mcp_check(job_ids: List[str], wait_seconds: float = 0, any_done: bool = Fals
 def cancel(job_id: str) -> Dict[str, Any]:
     import signal
 
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", job_id):
+        return {"error": f"No job '{job_id}'."}
+
     job = read_job(job_id)
     if job is None:
-        return {"error": f"No job '{job_id}'."}
+        # An incoming remote helper has a job ID but no local job record.
+        (_data_dir() / f"{job_id}.cancelled").touch()
+        return {
+            "id": job_id,
+            "status": "cancelled",
+            "agent": "remote helper",
+            "prompt": "",
+            "note": "Left a cancel marker for a remote helper.",
+        }
     if job["status"] in FINISHED:
         return {**job, "note": f"Job is already {job['status']}."}
 
@@ -923,11 +943,29 @@ def cancel(job_id: str) -> Dict[str, Any]:
             subprocess.run(["taskkill", "/PID", str(worker_pid), "/T", "/F"],
                            capture_output=True, check=True)
         else:
+            def children_of(pid):
+                try:
+                    result = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
+                    if result.returncode in (0, 1):  # 1 means no children.
+                        return [int(p) for p in result.stdout.split()]
+                except (OSError, ValueError):
+                    pass
+                # pgrep can be unusable in a sandbox; fall back to ps.
+                try:
+                    result = subprocess.run(["ps", "-Ao", "pid=,ppid="], capture_output=True, text=True)
+                    if result.returncode != 0:
+                        return []
+                    found = []
+                    for line in result.stdout.splitlines():
+                        parts = line.split()
+                        if len(parts) == 2 and parts[1] == str(pid):
+                            found.append(int(parts[0]))
+                    return found
+                except (OSError, ValueError):
+                    return []
+
             def descendants(pid):
-                result = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
-                if result.returncode != 1:  # pgrep returns 1 when there are no children.
-                    result.check_returncode()
-                for child in map(int, result.stdout.split()):
+                for child in children_of(pid):
                     if child != own_pid:
                         yield from descendants(child)
                         yield child
@@ -936,9 +974,14 @@ def cancel(job_id: str) -> Dict[str, Any]:
 
             def send_signal(pid, signum):
                 if _alive(pid):
+                    if pid == worker_pid:
+                        try:
+                            os.killpg(pid, signum)
+                        except (ProcessLookupError, PermissionError, OSError):
+                            pass
                     try:
                         os.kill(pid, signum)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, PermissionError, OSError):
                         pass
 
             for pid in pids:
@@ -948,6 +991,22 @@ def cancel(job_id: str) -> Dict[str, Any]:
                 time.sleep(0.05)
             for pid in pids:
                 send_signal(pid, signal.SIGKILL)
+
+    if "@" in str(job.get("agent", "")):
+        try:
+            host = _host(job["agent"].partition("@")[2])
+            script = f'export PATH="$PATH:{PATH_DIRS}"; agent-comms jobs --cancel {shlex.quote(job_id)}'
+            if host.get("shell") == "powershell":
+                remote_cmd = f"agent-comms jobs --cancel {job_id}"
+            else:
+                remote_cmd = f'exec "${{SHELL:-sh}}" -lc {shlex.quote(script)}'
+            subprocess.Popen(
+                ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host["ssh"], remote_cmd],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=_ssh_env(),
+            )
+        except Exception:
+            pass
 
     job.update(
         status="cancelled",
