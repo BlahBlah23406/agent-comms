@@ -19,6 +19,7 @@ from agent_comms.capsule.cloud.factory import get_cloud_provider
 from agent_comms.capsule.cloud.github import GitHubCloudProvider
 from agent_comms.capsule.cloud.relay import RelayCloudProvider
 from agent_comms.capsule.cloud.s3 import S3CloudProvider
+from tests.capsule_sandbox import capsule_sandbox
 from agent_comms.capsule.store import CapsuleStore
 from agent_comms.models.capsule import (
     AgentMetadata,
@@ -63,6 +64,7 @@ class TestCloudStorage(unittest.TestCase):
 
     def setUp(self):
         self.temp_store_dir = Path(tempfile.mkdtemp(prefix="agent_comms_test_capsules_")).resolve()
+        self.enterContext(capsule_sandbox(self.temp_store_dir / "home"))
         self.store = CapsuleStore(base_dir=self.temp_store_dir)
         self.capsule = create_sample_capsule()
 

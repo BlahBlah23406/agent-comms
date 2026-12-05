@@ -2,15 +2,17 @@ import importlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from tests.capsule_sandbox import capsule_sandbox
 from agent_comms.capsule.store import CapsuleStore
 from agent_comms.config import config_manager
-from agent_comms.fleet import titler
+from agent_comms.fleet import install, titler
 from agent_comms.fleet.autosave import autosave, capsule_id_for, latest, task_id_for
 from agent_comms.models.capsule import AgentMetadata, ContextCapsule, TaskGraph
 
@@ -38,6 +40,8 @@ class TestAutosave(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.temp_dir = Path(self._tmp.name)
+        self.enterContext(capsule_sandbox(self.temp_dir / "home"))
+        self.enterContext(patch.object(titler.runner, "_which", return_value="agy"))
         self.cfg_dir = self.temp_dir / "config"
         self.cfg_dir.mkdir()
         self.capsules_dir = self.temp_dir / "capsules"
@@ -51,7 +55,77 @@ class TestAutosave(unittest.TestCase):
     def _clean_env(self):
         env = dict(os.environ)
         env.pop("AGENT_COMMS_HELPER", None)
+        env.pop("CODEX_SANDBOX", None)
+        env.pop("CODEX_SANDBOX_NETWORK_DISABLED", None)
         return patch.dict(os.environ, env, clear=True)
+
+    def test_cli_hook_transcripts_and_helper_exclusion(self):
+        config_manager.set("install_version", install.INSTALL_VERSION)
+        config_manager.set("capsule_titler", "off")
+        goal = "Repair the café export"
+        reply = "<report>Export repaired.</report>"
+        cases = {
+            "codex": [
+                {"type": "session_meta", "payload": {"id": "fixture"}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "# AGENTS.md instructions\nRules"}]}},
+                {"type": "event_msg", "payload": {"type": "user_message", "message": goal}},
+                {"type": "event_msg", "payload": {"type": "agent_message", "message": "Investigating."}},
+                {"type": "event_msg", "payload": {"type": "agent_message", "message": reply}},
+                {"type": "event_msg", "payload": {"type": "token_count"}},
+            ],
+            "claude": [
+                {"type": "user", "message": {"role": "user", "content": goal}},
+                {"type": "assistant", "message": {"role": "assistant",
+                 "content": [{"type": "text", "text": reply}]}},
+            ],
+            "agy": [
+                {"type": "USER_INPUT", "content": f"<USER_REQUEST>{goal}</USER_REQUEST>"},
+                {"type": "PLANNER_RESPONSE", "content": reply},
+                {"type": "GENERIC", "content": "Tool finished."},
+            ],
+        }
+        for agent, rows in cases.items():
+            with self.subTest(agent=agent):
+                transcript = self.temp_dir / f"{agent}.jsonl"
+                transcript.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+                hook = {"cwd": str(self.cwd), "session_id": agent, "transcript_path": str(transcript)}
+                if agent == "agy":
+                    hook["conversationId"] = hook.pop("session_id")
+                    del hook["transcript_path"]
+                    logs = Path.home() / ".gemini" / "antigravity-cli" / "brain" / agent / ".system_generated" / "logs"
+                    logs.mkdir(parents=True)
+                    transcript.rename(logs / "transcript.jsonl")
+                command = [sys.executable, "-m", "agent_comms.cli", "autosave", "--agent", agent]
+                directory = Path.home() / ".agent-comms" / "capsules"
+                filename = f"*_{capsule_id_for(agent, agent)}.json"
+                for helper in ("1", "0"):
+                    result = subprocess.run(command, input=json.dumps(hook), text=True, capture_output=True,
+                                            check=True, timeout=15, env={**os.environ, "AGENT_COMMS_HELPER": helper})
+                    self.assertEqual(json.loads(result.stdout), {})
+                    paths = list(directory.glob(filename))
+                    if helper == "1":
+                        self.assertEqual(paths, [])
+                self.assertEqual(len(paths), 1)
+                saved = json.loads(paths[0].read_text(encoding="utf-8"))
+                self.assertEqual(saved["task_graph"]["goal"], goal)
+                self.assertEqual(saved["executive_summary"], reply)
+                self.assertTrue(saved["title"].strip())
+                self.assertIn(reply, saved["summary"])
+
+    def test_single_transcript_record_and_later_hook_without_transcript(self):
+        transcript = self.temp_dir / "single.jsonl"
+        transcript.write_text(json.dumps({"type": "PLANNER_RESPONSE", "content": "Fixed."}))
+        hook = {"cwd": str(self.cwd), "session_id": "single", "transcript_path": str(transcript), "prompt": "Fix export"}
+        with self._clean_env(), patch.object(titler, "pick_agent", return_value=None):
+            saved = autosave(hook, "agy", store=self.store)
+            self.assertEqual(saved.executive_summary, "Fixed.")
+            transcript.unlink()
+            again = autosave({**hook, "cwd": str(self.temp_dir), "prompt": "continue"}, "agy", store=self.store)
+            self.assertEqual(len(list(self.store.base_dir.glob("*.json"))), 1)
+            self.assertEqual(again.capsule_id, saved.capsule_id)
+            self.assertEqual(again.executive_summary, "Fixed.")
+            self.assertEqual(again.task_graph.goal, "Fix export")
 
     def test_every_stop_saves_and_overwrites_one_capsule_per_conversation(self):
         transcript = self.temp_dir / "chat.jsonl"
@@ -215,7 +289,7 @@ class TestAutosave(unittest.TestCase):
         self.assertEqual(len(remaining_after - set(manual_ids)), 10)
         self.assertEqual(remaining_after - set(manual_ids), set(chat_ids[-10:]))
 
-    def test_preserves_llm_title_and_summary_on_intermediate_turns(self):
+    def test_preserves_llm_title_and_updates_summary_on_intermediate_turns(self):
         with self._clean_env(), patch.object(config_manager, "config_dir", self.cfg_dir), patch.object(
             config_manager, "get", return_value=None
         ), patch.object(titler, "spawn_titler") as mock_spawn:
@@ -233,7 +307,7 @@ class TestAutosave(unittest.TestCase):
             c1.extra_metadata["llm_titled_turn"] = 1
             self.store.save(c1, push_remote=False)
 
-            # Turn 2 saves without clobbering the LLM title/summary.
+            # Turn 2 keeps the title and summarizes the new reply.
             c2 = autosave(
                 {
                     "cwd": str(self.cwd),
@@ -245,10 +319,7 @@ class TestAutosave(unittest.TestCase):
                 store=self.store,
             )
             self.assertEqual(c2.title, "RobotArm_Dashboard: fix 3D wrist joint mapping")
-            self.assertEqual(
-                titler.get_capsule_summary(c2),
-                "Fixed inverted wrist roll axis in joint_map.ts. Ready for elbow clamping.",
-            )
+            self.assertIn("Added unit tests for wrist roll", titler.get_capsule_summary(c2))
             self.assertEqual(c2.extra_metadata["title_source"], "llm")
             self.assertEqual(c2.extra_metadata["turns"], 2)
             self.assertIn("Added unit tests", c2.executive_summary)

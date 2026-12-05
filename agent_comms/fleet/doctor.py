@@ -105,7 +105,30 @@ def _check_agent_local(name: str, is_windows: bool) -> Dict[str, Any]:
             info["force_file_token_env"] = bool(os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"))
         else:
             info["force_file_token_env"] = None
+    if name == "codex":
+        info["hooks_trusted"] = _codex_hooks_trusted()
     return info
+
+
+def _codex_hooks_trusted() -> Optional[bool]:
+    """Whether Codex approved the agent-comms hooks; None if they aren't installed.
+
+    Codex only runs hooks the user approved once in its hooks browser; the approval
+    lands in config.toml as [hooks.state."<path>/hooks.json:stop:..."] trusted_hash.
+    """
+    home = Path.home() / ".codex"
+    try:
+        hooks = (home / "hooks.json").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if "agent_comms" not in hooks:
+        return None
+    try:
+        cfg = (home / "config.toml").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return any("hooks.json:stop:" in line and line.lstrip().startswith("[hooks.state.")
+               for line in cfg.splitlines())
 
 
 def collect_local(agents: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -440,6 +463,16 @@ def evaluate_machine(
                 ))
             else:
                 items.append(_item("OK", f"agent {agent_name}", f"{ver}{path_str}"))
+
+        if agent_name == "codex" and ainfo.get("hooks_trusted") is not None:
+            if ainfo["hooks_trusted"]:
+                items.append(_item("OK", "codex hooks", "approved (chats save capsules)"))
+            else:
+                items.append(_item(
+                    "PROBLEM", "codex hooks",
+                    "agent-comms hooks not approved, so Codex chats never save capsules",
+                    f"on {target_label} start `codex`, type /hooks and approve the agent-comms Stop and PostToolUse hooks",
+                ))
 
         if agent_name == "agy":
             if ainfo.get("token_file_exists"):

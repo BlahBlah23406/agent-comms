@@ -54,7 +54,7 @@ def _text(content: Any) -> str:
             for c in content
             if isinstance(c, dict) and c.get("type", "text") in ("text", "input_text", "output_text")
         ]
-        return "\n".join(p for p in parts if p)
+        return "\n".join(p for p in parts if isinstance(p, str) and p)
     return ""
 
 
@@ -65,25 +65,43 @@ def _message(obj: Any) -> Optional[Tuple[str, str]]:
     if not isinstance(msg, dict):
         return None
     role = msg.get("role") or obj.get("type")
+    content = msg.get("content")
+    if obj.get("type") == "event_msg":
+        role = {"user_message": "user", "agent_message": "assistant"}.get(msg.get("type"))
+        content = msg.get("message")
     role = ROLES.get(role, role)
     if role not in ("user", "assistant"):
         return None
-    text = _text(msg.get("content"))
-    request = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", text, re.S)
-    text = (request.group(1) if request else text).strip()
-    if not text or text.startswith("<") or (role == "user" and INJECTED.match(text)):
+    text = _text(content).strip()
+    if role == "user":
+        request = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", text, re.S)
+        if request:
+            text = request.group(1).strip()
+        elif INJECTED.match(text):
+            marker = "## My request for Codex:"
+            if not text.startswith("# Context from my IDE") or marker not in text:
+                return None
+            text = text.partition(marker)[2].strip()
+        elif text.startswith(("<environment_context>", "<command-name>", "<local-command-", "<system-reminder>")):
+            return None
+    if not text:
         return None
     return role, text
 
 
 def read_transcript(path: Optional[str]) -> Tuple[List[Tuple[str, str]], str]:
     """Returns (messages, raw tail) from a Claude, Codex, or Gemini transcript."""
-    if not path or not Path(path).is_file():
+    if not path:
         return [], ""
-    raw = Path(path).read_text(encoding="utf-8", errors="ignore")
+    try:
+        raw = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return [], ""
     try:
         whole = json.loads(raw)
-        rows = whole.get("messages", []) if isinstance(whole, dict) else whole
+        rows = whole.get("messages", [whole]) if isinstance(whole, dict) else whole
+        if not isinstance(rows, list):
+            rows = []
     except ValueError:
         rows = []
         for line in raw.splitlines():
@@ -91,7 +109,11 @@ def read_transcript(path: Optional[str]) -> Tuple[List[Tuple[str, str]], str]:
                 rows.append(json.loads(line))
             except ValueError:
                 continue
-    messages = [m for m in (_message(r) for r in rows) if m]
+    messages = []
+    for row in rows:
+        message = _message(row)
+        if message and messages[-1:] != [message]:
+            messages.append(message)
     tail = "\n".join(raw.splitlines()[-3:])
     return messages, tail
 
@@ -163,12 +185,24 @@ def autosave(
     if _is_helper_env():
         return None
 
-    folder = Path(payload.get("cwd") or Path.cwd()).resolve()
-    session_id = str(payload.get("session_id") or payload.get("conversationId") or folder)
+    folder = Path(payload.get("cwd") or payload.get("workingDirectory") or Path.cwd()).resolve()
+    transcript = payload.get("transcript_path") or payload.get("transcriptPath")
+    session_id = payload.get("session_id") or payload.get("conversationId") or payload.get("sessionId")
+    if not (session_id or transcript):
+        return None
+    session_id = str(session_id or Path(transcript).resolve())
     turn = 0 if force else _count_turn(session_id)
 
-    messages, tail = read_transcript(payload.get("transcript_path") or payload.get("transcriptPath"))
-    reply = payload.get("last_assistant_message") or payload.get("prompt_response") or ""
+    messages, tail = read_transcript(transcript)
+    if agent == "agy" and not messages and re.fullmatch(r"[a-zA-Z0-9_-]+", session_id):
+        # Stop hooks can identify the conversation without supplying a transcript path.
+        logs = Path.home() / ".gemini" / "antigravity-cli" / "brain" / session_id / ".system_generated" / "logs"
+        for log in sorted(logs.glob("transcript*.jsonl"), key=lambda p: p.stat().st_mtime_ns):
+            records, log_tail = read_transcript(str(log))
+            messages.extend(records)
+            if log_tail:
+                tail = log_tail
+    reply = _text(payload.get("last_assistant_message") or payload.get("lastAssistantMessage") or payload.get("prompt_response")).strip()
     limited = hit_limit(f"{reply}\n{tail}") or bool(payload.get("near_limit"))
 
     # Every Stop saves a capsule by default, even if legacy config still has autosave_every=2.
@@ -182,20 +216,28 @@ def autosave(
 
     existing: Optional[ContextCapsule] = None
     existing_path = store.base_dir / f"{task_id}_{capsule_id}.json"
+    if not existing_path.is_file():
+        # A chat can change working directory between hooks. Keep its original store key.
+        existing_path = next(store.base_dir.glob(f"*_{capsule_id}.json"), existing_path)
     if existing_path.is_file():
         try:
             existing = store.load_from_file(existing_path)
+            task_id = existing.task_id
         except Exception:
             existing = None
 
     users = [t for r, t in messages if r == "user"]
     if not reply:
         reply = next((t for r, t in reversed(messages) if r == "assistant"), "")
-    prompt_text = payload.get("prompt") or payload.get("lastUserInput") or ""
+    if not users and existing and existing.task_graph.goal != "Unknown goal":
+        users.append(existing.task_graph.goal)
+    prompt_text = _text(payload.get("prompt") or payload.get("lastUserInput")).strip()
     if prompt_text and (not users or users[-1] != prompt_text):
         users = [*users, prompt_text]
 
-    first = users[0] if users else (prompt_text or "Unknown goal")
+    first = users[0] if users else "Unknown goal"
+    if not reply and existing and existing.executive_summary != "No reply yet.":
+        reply = existing.executive_summary
     last = prompt_text or (users[-1] if users else first)
     if len(last) < 40:
         # "continue" alone says nothing; add the last real request.
@@ -214,11 +256,12 @@ def autosave(
 
     has_llm_title = existing is not None and existing_meta.get("title_source") == "llm" and bool(existing.title)
     title = existing.title if has_llm_title else h_title
-    existing_summary = titler.get_capsule_summary(existing) if has_llm_title else ""
+    same_reply = existing is not None and existing.executive_summary == reply[:2000]
+    existing_summary = titler.get_capsule_summary(existing) if has_llm_title and same_reply else ""
     summary = existing_summary or h_summary
     title_source = "llm" if has_llm_title else "heuristic"
 
-    capsule = CapsulePackager(workspace_path=folder).package(
+    capsule = CapsulePackager(workspace_path=folder, store=store).package(
         task_id=task_id,
         title=title,
         executive_summary=reply[:2000] or "No reply yet.",

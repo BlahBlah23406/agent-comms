@@ -19,6 +19,9 @@ import tempfile
 import time
 from pathlib import Path
 import shutil
+from unittest.mock import patch
+
+from tests.capsule_sandbox import capsule_sandbox
 
 from agent_comms.capsule.cloud.relay import RelayCloudProvider
 from agent_comms.capsule.packager import CapsulePackager
@@ -64,6 +67,7 @@ def simulate_cross_session_and_cloud_sync():
         standby_node = StandbyNode(
             machine_alias="gpu-desktop-rig",
             discovery_port=udp_port,
+            relay_url=f"ws://127.0.0.1:{relay_port}/ws",
             workspace_path=machine_b_ws,
             auto_unpack_capsules=True,
         )
@@ -127,7 +131,10 @@ def simulate_cross_session_and_cloud_sync():
         await standby_node.stop()
 
     try:
-        asyncio.run(run_scenario())
+        with capsule_sandbox(test_dir / "home"), patch("agent_comms.quota.watchdog.SessionWatchdog.start"), patch.object(
+            UDPDiscoveryBroadcaster, "_get_destinations", lambda node, *args: [("127.0.0.1", node.port)]
+        ):
+            asyncio.run(run_scenario())
     finally:
         if test_dir.exists():
             shutil.rmtree(test_dir, ignore_errors=True)

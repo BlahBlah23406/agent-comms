@@ -117,6 +117,7 @@ class TestFleet(unittest.TestCase):
         self.assertEqual(messages, [("user", "Fix the bug"), ("assistant", "Fixed it.")])
 
     def test_autosave_every_second_turn_and_immediate_on_limit(self):
+        self.enterContext(patch("agent_comms.fleet.titler.pick_agent", return_value=None))
         cfg_dir = self.temp_dir / "config"
         cfg_dir.mkdir()
         store = CapsuleStore(base_dir=self.temp_dir / "capsules")
@@ -758,6 +759,7 @@ class TestFleet(unittest.TestCase):
                     self.assertEqual(popen.call_count, 1)
 
     def test_autosave_with_near_limit_marks_metadata(self):
+        self.enterContext(patch("agent_comms.fleet.titler.pick_agent", return_value=None))
         cfg_dir = self.temp_dir / "config"
         cfg_dir.mkdir()
         store = CapsuleStore(base_dir=self.temp_dir / "capsules")

@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.capsule_sandbox import capsule_sandbox
 from agent_comms.capsule.store import CapsuleStore
 from agent_comms.quota.guard import QuotaGuard
 from agent_comms.quota.models import AIProvider, QuotaBudget, QuotaWindow
@@ -21,6 +22,7 @@ class TestQuotaGuard(unittest.TestCase):
 
     def setUp(self):
         self.temp_dir = Path(tempfile.mkdtemp(prefix="agent_comms_test_quota_")).resolve()
+        self.enterContext(capsule_sandbox(self.temp_dir / "home"))
         self.tracker = QuotaTracker(data_path=self.temp_dir)
         self.store = CapsuleStore(base_dir=self.temp_dir / "capsules")
         self.guard = QuotaGuard(

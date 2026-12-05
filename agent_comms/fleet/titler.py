@@ -599,7 +599,9 @@ def run_titler_job(job: Dict[str, Any]) -> bool:
             return False
 
         capsule.title = new_title
-        set_capsule_summary(capsule, new_summary)
+        # A slower titler may finish after the next Stop has saved a newer reply.
+        if capsule.executive_summary == (str(job.get("last_reply") or "")[:2000] or "No reply yet."):
+            set_capsule_summary(capsule, new_summary)
         prev_turn = int(capsule.extra_metadata.get("llm_titled_turn") or 0)
         job_turn = int(job.get("turn") or 1)
         capsule.extra_metadata.update({

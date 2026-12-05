@@ -272,7 +272,7 @@ class TestTitler(unittest.TestCase):
             "storage_url": None,
             "folder_name": "RobotArm_Dashboard",
             "user_messages": ["hey can you fix the joint mapping in the robot arm 3d view thanks"],
-            "last_reply": "Updated joint_map.ts.",
+            "last_reply": cap.executive_summary,
             "turn": 1,
             "push_remote": False,
         }
@@ -320,6 +320,14 @@ class TestTitler(unittest.TestCase):
         reloaded2 = store.load_from_file(saved_path)
         self.assertEqual(reloaded2.title, "RobotArm_Dashboard: fix 3D wrist joint mapping")
         self.assertEqual(reloaded2.extra_metadata["llm_titled_turn"], 1)
+
+        # A detached job for an older reply must preserve the newer summary.
+        reloaded2.executive_summary = "All wrist-roll tests passed."
+        titler.set_capsule_summary(reloaded2, "Wrist-roll verification finished.")
+        store.save(reloaded2, push_remote=False)
+        with patch.object(titler, "call_llm_titler", return_value=("Updated joint mapping", "Old reply.", "agy", None)):
+            self.assertTrue(titler.run_titler_job(job))
+        self.assertEqual(titler.get_capsule_summary(store.load_from_file(saved_path)), "Wrist-roll verification finished.")
 
     def test_spawn_titler_skips_when_off(self):
         cfg_dir = self.temp_dir / "cfg"

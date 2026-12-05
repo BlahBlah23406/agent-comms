@@ -7,6 +7,7 @@ the autosave hook, the MCP server, and a short instructions block.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import subprocess
@@ -119,6 +120,31 @@ def tick_command(python: str, agent: str) -> str:
     return f'"{python}" "{Path(__file__).with_name("tick.py")}" {agent}'
 
 
+def statusline_command(python: str, chain: str = "") -> str:
+    script = Path(__file__).with_name("statusline.py")
+    cmd = f'"{python}" "{script}" claude'
+    if chain:
+        encoded = base64.urlsafe_b64encode(chain.encode("utf-8")).decode("ascii")
+        cmd += f" --chain-b64 {encoded}"
+    return cmd
+
+
+def _extract_chained_statusline(existing_cmd: str) -> str:
+    """Return the original user statusLine command to chain, preserving it across re-installs."""
+    cmd = existing_cmd.strip()
+    if not cmd:
+        return ""
+    if "statusline.py" in cmd and ("agent_comms" in cmd or "agent-comms" in cmd):
+        m = re.search(r"--chain-b64\s+([A-Za-z0-9_=-]+)", cmd)
+        if not m:
+            return ""
+        try:
+            return base64.urlsafe_b64decode(m.group(1).encode("ascii")).decode("utf-8")
+        except Exception:
+            return ""
+    return cmd
+
+
 def install_claude(home: Path, python: str):
     path = home / ".claude" / "settings.json"
     data = _read_json(path)
@@ -126,6 +152,15 @@ def install_claude(home: Path, python: str):
     _drop_hooks(hooks, "PreToolUse")
     _set_hook(hooks, "Stop", hook_command(python, "claude"))
     _set_hook(hooks, "PostToolUse", tick_command(python, "claude"), matcher="*")
+    existing_sl = data.get("statusLine")
+    if isinstance(existing_sl, dict):
+        chain = _extract_chained_statusline(str(existing_sl.get("command") or ""))
+        sl = dict(existing_sl)
+        sl["type"] = "command"
+        sl["command"] = statusline_command(python, chain)
+    else:
+        sl = {"type": "command", "command": statusline_command(python)}
+    data["statusLine"] = sl
     _write_json(path, data)
     return path
 
@@ -204,7 +239,8 @@ def install_agy(home: Path, python: str, alias: str):
     data = _read_json(path)
     data["agent-comms"] = {
         "Stop": [{"type": "command", "command": hook_command(python, "agy"), "timeout": 30}],
-        "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": tick_command(python, "agy"), "timeout": 10}]}],
+        "PreInvocation": [{"type": "command", "command": tick_command(python, "agy"), "timeout": 30}],
+        "PostInvocation": [{"type": "command", "command": tick_command(python, "agy"), "timeout": 30}],
     }
     _write_json(path, data)
     subprocess.run(
@@ -248,7 +284,7 @@ def install_all(home: Path, alias: str, peers: List[str], python: str = sys.exec
 
 
 # Bump when GUIDANCE, hooks or Codex options change, so existing installs pick them up.
-INSTALL_VERSION = 7
+INSTALL_VERSION = 8
 
 
 def refresh_if_outdated(python: str = sys.executable) -> bool:

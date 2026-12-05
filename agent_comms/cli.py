@@ -1017,7 +1017,7 @@ def handle_autosave(args):
             raw = Path(args.payload).read_text(encoding="utf-8")
             Path(args.payload).unlink(missing_ok=True)
         else:
-            raw = sys.stdin.read()
+            raw = getattr(sys.stdin, "buffer", sys.stdin).read()
         payload = json.loads(raw or "{}")
     except (OSError, ValueError):
         payload = {}
@@ -1514,9 +1514,9 @@ def main():
     q_watch.set_defaults(func=handle_quota_watch)
 
     # --- Autosave & Fleet Subcommands ---
-    auto_p = subparsers.add_parser("autosave", help="Hook: save a capsule every other turn (reads hook JSON on stdin)")
+    auto_p = subparsers.add_parser("autosave", help="Hook: update the chat capsule after each reply (reads hook JSON on stdin)")
     auto_p.add_argument("--agent", default="claude", help="Which agent is calling (claude, codex, gemini, agy)")
-    auto_p.add_argument("--every", type=int, help="Save every N turns (default 2)")
+    auto_p.add_argument("--every", type=int, help="Save every N turns (default 1)")
     auto_p.add_argument("--force", action="store_true", help="Save now, whatever the turn count")
     auto_p.add_argument("--payload", help=argparse.SUPPRESS)
     auto_p.set_defaults(func=handle_autosave)

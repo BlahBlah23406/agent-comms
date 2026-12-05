@@ -10,8 +10,10 @@ import shutil
 import socket
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
+from tests.capsule_sandbox import capsule_sandbox
 from agent_comms.capsule.store import CapsuleStore
 from agent_comms.mesh.node import DualBrainNode
 from agent_comms.models.capsule import (
@@ -45,6 +47,12 @@ class TestCrossSession(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.temp_dir = Path(tempfile.mkdtemp(prefix="agent_comms_test_session_")).resolve()
+        self.enterContext(capsule_sandbox(self.temp_dir / "home"))
+
+        self.enterContext(patch("agent_comms.quota.watchdog.SessionWatchdog.start"))
+        self.enterContext(patch.object(
+            UDPDiscoveryBroadcaster, "_get_destinations", lambda node, *args: [("127.0.0.1", node.port)]
+        ))
 
     async def asyncTearDown(self):
         if self.temp_dir.exists():
@@ -139,6 +147,7 @@ class TestCrossSession(unittest.IsolatedAsyncioTestCase):
         standby_node = StandbyNode(
             machine_alias="machine-b",
             discovery_port=udp_port,
+            relay_url=f"ws://127.0.0.1:{relay_port}/ws",
             workspace_path=self.temp_dir,
             auto_unpack_capsules=True,
         )
