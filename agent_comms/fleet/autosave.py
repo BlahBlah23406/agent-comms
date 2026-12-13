@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -26,9 +27,38 @@ from agent_comms.quota.watchdog import RATE_LIMIT_PATTERNS
 KEEP_LOCAL = 40
 MAX_SESSIONS = 200
 HELPER_ENV = "AGENT_COMMS_HELPER"
+MAX_TRANSCRIPT_BYTES = 4 * 1024 * 1024
+TRANSCRIPT_HEAD_BYTES = 256 * 1024
+TRANSCRIPT_TAIL_BYTES = 1024 * 1024
+SAVE_SYNC_TIMEOUT = 2.5
 # Instruction files and IDE context the CLIs send as if the user typed them.
 INJECTED = re.compile(r"#\s*(AGENTS\.md|CLAUDE\.md|GEMINI\.md) instructions|# Context from my IDE", re.I)
 ROLES = {"gemini": "assistant", "model": "assistant", "USER_INPUT": "user", "PLANNER_RESPONSE": "assistant"}
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_folder(payload: Dict[str, Any]) -> Path:
+    raw = payload.get("cwd") or payload.get("workingDirectory")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return Path(raw).resolve()
+        except (OSError, ValueError):
+            try:
+                return Path(raw)
+            except (OSError, ValueError):
+                pass
+    try:
+        return Path.cwd().resolve()
+    except OSError:
+        return Path(".")
 
 
 def _is_helper_env() -> bool:
@@ -89,32 +119,67 @@ def _message(obj: Any) -> Optional[Tuple[str, str]]:
     return role, text
 
 
+def _parse_jsonl_lines(text: str) -> List[Any]:
+    rows: List[Any] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows
+
+
 def read_transcript(path: Optional[str]) -> Tuple[List[Tuple[str, str]], str]:
     """Returns (messages, raw tail) from a Claude, Codex, or Gemini transcript."""
-    if not path:
+    if not path or not isinstance(path, str):
         return [], ""
     try:
-        raw = Path(path).read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
+        p = Path(path)
+        if not p.is_file():
+            return [], ""
+        size = p.stat().st_size
+    except (OSError, ValueError):
         return [], ""
+
+    rows: List[Any] = []
+    tail = ""
     try:
-        whole = json.loads(raw)
-        rows = whole.get("messages", [whole]) if isinstance(whole, dict) else whole
-        if not isinstance(rows, list):
-            rows = []
-    except ValueError:
-        rows = []
-        for line in raw.splitlines():
+        if size <= MAX_TRANSCRIPT_BYTES:
+            raw = p.read_bytes().decode("utf-8-sig", errors="replace")
             try:
-                rows.append(json.loads(line))
+                whole = json.loads(raw)
+                rows = whole.get("messages", [whole]) if isinstance(whole, dict) else whole
+                if not isinstance(rows, list):
+                    rows = []
             except ValueError:
-                continue
+                rows = _parse_jsonl_lines(raw)
+            tail = "\n".join(raw.splitlines()[-3:])
+        else:
+            # Huge transcript: read head (initial user goal) + tail (latest turns/reply)
+            # so hooks always finish in milliseconds regardless of file size.
+            with open(p, "rb") as f:
+                head_bytes = f.read(TRANSCRIPT_HEAD_BYTES)
+                tail_start = max(0, size - TRANSCRIPT_TAIL_BYTES)
+                f.seek(tail_start)
+                tail_bytes = f.read()
+            head_text = head_bytes.decode("utf-8-sig", errors="replace")
+            if "\n" in head_text:
+                head_text = head_text.rsplit("\n", 1)[0]
+            tail_text = tail_bytes.decode("utf-8", errors="replace")
+            if tail_start > 0 and "\n" in tail_text:
+                tail_text = tail_text.split("\n", 1)[1]
+            rows = _parse_jsonl_lines(head_text) + _parse_jsonl_lines(tail_text)
+            tail = "\n".join(tail_text.splitlines()[-3:])
+    except (OSError, ValueError):
+        return [], ""
+
     messages = []
     for row in rows:
         message = _message(row)
         if message and messages[-1:] != [message]:
             messages.append(message)
-    tail = "\n".join(raw.splitlines()[-3:])
     return messages, tail
 
 
@@ -125,12 +190,18 @@ def hit_limit(text: str) -> bool:
 def _count_turn(session_id: str) -> int:
     state_file = config_manager.config_dir / "turns.json"
     try:
-        state = json.loads(state_file.read_text(encoding="utf-8"))
+        loaded = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+        state = loaded if isinstance(loaded, dict) else {}
     except (OSError, ValueError):
         state = {}
-    state[session_id] = state.pop(session_id, 0) + 1
+    prev = _safe_int(state.pop(session_id, 0), 0)
+    state[session_id] = prev + 1
     state = dict(list(state.items())[-MAX_SESSIONS:])
-    state_file.write_text(json.dumps(state), encoding="utf-8")
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+    except OSError:
+        pass
     return state[session_id]
 
 
@@ -144,7 +215,10 @@ def _is_autosave_chat(data: Dict[str, Any]) -> bool:
 
 def _prune(store: CapsuleStore, task_id: str):
     """Prune oldest autosave conversation capsules for this folder; never delete non-autosave capsules."""
-    if not store.base_dir or not store.base_dir.exists():
+    try:
+        if not store.base_dir or not store.base_dir.exists():
+            return
+    except OSError:
         return
     try:
         keep_cfg = config_manager.get("autosave_keep")
@@ -155,9 +229,13 @@ def _prune(store: CapsuleStore, task_id: str):
         return
 
     autosaves: List[Tuple[Tuple[float, str], Path]] = []
-    for path in store.base_dir.glob(f"{task_id}_*.json"):
+    try:
+        candidates = list(store.base_dir.glob(f"{task_id}_*.json"))
+    except OSError:
+        return
+    for path in candidates:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
             if not isinstance(data, dict) or not _is_autosave_chat(data):
                 continue
             stat = path.stat()
@@ -171,8 +249,37 @@ def _prune(store: CapsuleStore, task_id: str):
         return
     autosaves.sort(key=lambda item: item[0])
     for _, path in autosaves[:-keep]:
-        path.unlink(missing_ok=True)
-        path.with_suffix(".md").unlink(missing_ok=True)
+        try:
+            path.unlink(missing_ok=True)
+            path.with_suffix(".md").unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+def _save_with_budget(store: CapsuleStore, capsule: ContextCapsule, timeout: Optional[float] = None) -> bool:
+    """Save capsule without letting a slow/stalled storage server block the chat hook."""
+    effective_timeout = SAVE_SYNC_TIMEOUT if timeout is None else timeout
+    err: List[BaseException] = []
+
+    def _run():
+        try:
+            store.save(capsule)
+        except BaseException as exc:
+            err.append(exc)
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout=effective_timeout)
+    if worker.is_alive():
+        # Local files are written before network sync; mark pending sync best-effort and return promptly.
+        mark = getattr(store, "_mark_pending_sync", None)
+        if callable(mark):
+            try:
+                mark(capsule.capsule_id)
+            except Exception:
+                pass
+        return True
+    return not err
 
 
 def autosave(
@@ -182,26 +289,43 @@ def autosave(
     store: Optional[CapsuleStore] = None,
     force: bool = False,
 ) -> Optional[ContextCapsule]:
-    if _is_helper_env():
+    if _is_helper_env() or not isinstance(payload, dict):
         return None
 
-    folder = Path(payload.get("cwd") or payload.get("workingDirectory") or Path.cwd()).resolve()
-    transcript = payload.get("transcript_path") or payload.get("transcriptPath")
+    folder = _safe_folder(payload)
+    transcript_raw = payload.get("transcript_path") or payload.get("transcriptPath")
+    transcript = transcript_raw if isinstance(transcript_raw, str) and transcript_raw else None
     session_id = payload.get("session_id") or payload.get("conversationId") or payload.get("sessionId")
     if not (session_id or transcript):
         return None
-    session_id = str(session_id or Path(transcript).resolve())
+    if session_id:
+        session_id = str(session_id)
+    else:
+        try:
+            session_id = str(Path(transcript).resolve())
+        except (OSError, ValueError):
+            session_id = str(transcript)
     turn = 0 if force else _count_turn(session_id)
 
     messages, tail = read_transcript(transcript)
     if agent == "agy" and not messages and re.fullmatch(r"[a-zA-Z0-9_-]+", session_id):
         # Stop hooks can identify the conversation without supplying a transcript path.
-        logs = Path.home() / ".gemini" / "antigravity-cli" / "brain" / session_id / ".system_generated" / "logs"
-        for log in sorted(logs.glob("transcript*.jsonl"), key=lambda p: p.stat().st_mtime_ns):
-            records, log_tail = read_transcript(str(log))
-            messages.extend(records)
-            if log_tail:
-                tail = log_tail
+        try:
+            logs = Path.home() / ".gemini" / "antigravity-cli" / "brain" / session_id / ".system_generated" / "logs"
+            if logs.is_dir():
+                log_files = []
+                for log in logs.glob("transcript*.jsonl"):
+                    try:
+                        log_files.append((log.stat().st_mtime_ns, log))
+                    except OSError:
+                        continue
+                for _, log in sorted(log_files, key=lambda item: item[0]):
+                    records, log_tail = read_transcript(str(log))
+                    messages.extend(records)
+                    if log_tail:
+                        tail = log_tail
+        except (OSError, ValueError):
+            pass
     reply = _text(payload.get("last_assistant_message") or payload.get("lastAssistantMessage") or payload.get("prompt_response")).strip()
     limited = hit_limit(f"{reply}\n{tail}") or bool(payload.get("near_limit"))
 
@@ -210,21 +334,24 @@ def autosave(
     if every is not None and every > 1 and not force and turn % every and not limited:
         return None
 
-    store = store or CapsuleStore()
+    try:
+        store = store or CapsuleStore()
+    except (OSError, ValueError):
+        return None
     task_id = task_id_for(folder)
     capsule_id = capsule_id_for(agent, session_id)
 
     existing: Optional[ContextCapsule] = None
-    existing_path = store.base_dir / f"{task_id}_{capsule_id}.json"
-    if not existing_path.is_file():
-        # A chat can change working directory between hooks. Keep its original store key.
-        existing_path = next(store.base_dir.glob(f"*_{capsule_id}.json"), existing_path)
-    if existing_path.is_file():
-        try:
+    try:
+        existing_path = store.base_dir / f"{task_id}_{capsule_id}.json"
+        if not existing_path.is_file():
+            # A chat can change working directory between hooks. Keep its original store key.
+            existing_path = next(store.base_dir.glob(f"*_{capsule_id}.json"), existing_path)
+        if existing_path.is_file():
             existing = store.load_from_file(existing_path)
             task_id = existing.task_id
-        except Exception:
-            existing = None
+    except Exception:
+        existing = None
 
     users = [t for r, t in messages if r == "user"]
     if not reply:
@@ -246,7 +373,7 @@ def autosave(
             last = f"{last} (earlier request: {earlier[:600]})"
 
     existing_meta = existing.extra_metadata if (existing and isinstance(existing.extra_metadata, dict)) else {}
-    prev_turns = int(existing_meta.get("turns") or existing_meta.get("turn") or 0)
+    prev_turns = _safe_int(existing_meta.get("turns") or existing_meta.get("turn"), 0)
     turns = max(prev_turns, turn) if not force else max(prev_turns, 1)
     if not force and turns < 1:
         turns = 1
@@ -261,16 +388,25 @@ def autosave(
     summary = existing_summary or h_summary
     title_source = "llm" if has_llm_title else "heuristic"
 
-    capsule = CapsulePackager(workspace_path=folder, store=store).package(
-        task_id=task_id,
-        title=title,
-        executive_summary=reply[:2000] or "No reply yet.",
-        goal=first[:1500],
-        next_action=f"Continue from the last request: {last[:800]}",
-        agent_name=agent,
-        session_id=session_id,
-        capture_loose_files=False,
-    )
+    pkg_folder = folder
+    try:
+        if folder.is_file():
+            pkg_folder = folder.parent
+    except OSError:
+        pass
+    try:
+        capsule = CapsulePackager(workspace_path=pkg_folder, store=store).package(
+            task_id=task_id,
+            title=title,
+            executive_summary=reply[:2000] or "No reply yet.",
+            goal=first[:1500],
+            next_action=f"Continue from the last request: {last[:800]}",
+            agent_name=agent,
+            session_id=session_id,
+            capture_loose_files=False,
+        )
+    except Exception:
+        return None
 
     now_iso = datetime.now(timezone.utc).isoformat()
     started_at = existing_meta.get("started_at") or (existing.created_at if existing else None) or now_iso
@@ -282,7 +418,10 @@ def autosave(
     prev_llm_turn = existing_meta.get("llm_titled_turn")
     prev_attempted_turn = existing_meta.get("llm_attempted_turn")
     effective_last = prev_llm_turn if prev_llm_turn is not None else prev_attempted_turn
-    want_titler = titler.should_title(turns, effective_last) and titler.pick_agent() is not None
+    try:
+        want_titler = titler.should_title(turns, effective_last) and titler.pick_agent() is not None
+    except Exception:
+        want_titler = False
 
     capsule.extra_metadata.update({
         "autosave": True,
@@ -308,11 +447,19 @@ def autosave(
     if payload.get("near_limit"):
         capsule.extra_metadata["near_limit"] = payload["near_limit"]
 
-    store.save(capsule)
-    _prune(store, capsule.task_id)
+    if not _save_with_budget(store, capsule):
+        return None
+    try:
+        _prune(store, capsule.task_id)
+    except Exception:
+        pass
 
-    saved_path = store.base_dir / f"{capsule.task_id}_{capsule.capsule_id}.json"
-    if want_titler and saved_path.is_file():
+    try:
+        saved_path = store.base_dir / f"{capsule.task_id}_{capsule.capsule_id}.json"
+        has_saved = saved_path.is_file()
+    except OSError:
+        has_saved = False
+    if want_titler and has_saved:
         is_default = bool(getattr(store, "_is_default_store", False))
         try:
             titler.spawn_titler(
@@ -335,7 +482,11 @@ def autosave(
 def latest(task_id: str, store: Optional[CapsuleStore] = None) -> Optional[ContextCapsule]:
     store = store or CapsuleStore()
     best: Optional[ContextCapsule] = None
-    for path in store.base_dir.glob(f"{task_id}_*.json"):
+    try:
+        paths = list(store.base_dir.glob(f"{task_id}_*.json"))
+    except OSError:
+        paths = []
+    for path in paths:
         try:
             cap = store.load_from_file(path)
         except Exception:

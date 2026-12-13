@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from agent_comms.config import config_manager
 from agent_comms.fleet import capacity
-from agent_comms.fleet import remote, routing
+from agent_comms.fleet import remote, routing, tick
 
 COMMANDS = {
     "claude": {
@@ -366,8 +366,40 @@ def machine_weights() -> Dict[str, float]:
     return weights
 
 
+def _job_model(job: Dict[str, Any], slot: str) -> Optional[str]:
+    provider, _, host = slot.partition("@")
+    override = job.get("model_override") if job.get("model_provider", provider) == provider else None
+    return routing.model_for(provider, job["tier"], host, override)
+
+
+def _ollama_ready(slot: str, tier: str, override: Optional[str]) -> bool:
+    host = slot.partition("@")[2]
+    model = override or routing.model_for("ollama", tier, host)
+    if not isinstance(model, str) or not model:
+        return False
+    if host:
+        try:
+            target = _host(host)
+        except ValueError:
+            return False
+        command = "ollama list" if target.get("shell") == "powershell" else f'export PATH="$PATH:{PATH_DIRS}"; ollama list'
+        if not target.get("ssh"):
+            return False
+        argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", target["ssh"], command]
+    else:
+        argv = [_which("ollama") or "ollama", "list"]
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=5,
+                                env=_ssh_env() if host else None)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    names = {line.split()[0] for line in result.stdout.splitlines()[1:] if line.strip()}
+    return result.returncode == 0 and (model in names or model + ":latest" in names)
+
+
 def pick(exclude: Optional[List[str]] = None, avoid: Optional[set] = None,
-         batch: Optional[Dict[str, int]] = None, tier: Optional[str] = None) -> Optional[str]:
+         batch: Optional[Dict[str, int]] = None, tier: Optional[str] = None,
+         ollama_model: Optional[str] = None) -> Optional[str]:
     """Least-used free slot. Providers in `avoid` (the caller's own) go last; within a batch,
     providers take turns (`batch` counts what each already got)."""
     def weight(r):
@@ -379,6 +411,8 @@ def pick(exclude: Optional[List[str]] = None, avoid: Optional[set] = None,
     rows = [r for r in rows if r["agent"].partition("@")[2] not in full]
     if any("@" not in r["agent"] for r in rows) and capacity.check()["busy"]:
         rows = [r for r in rows if "@" in r["agent"]]
+    rows = [r for r in rows if r["agent"].partition("@")[0] != "ollama"
+            or _ollama_ready(r["agent"], tier or routing.DEFAULT_TIER, ollama_model)]
     if not rows:
         return None
     avoid = avoid or set()
@@ -392,10 +426,18 @@ def pick(exclude: Optional[List[str]] = None, avoid: Optional[set] = None,
         provider = r["agent"].partition("@")[0]
         by_provider[provider] = by_provider.get(provider, 0) + load(r)
 
+    quotas = routing.quota_percentages()
+    stop_at = tick._to_float(config_manager.get("stop_at_percent"))
+    if stop_at is None:
+        stop_at = tick.STOP_AT_PERCENT
+    below_limit = [r for r in rows if quotas.get(r["agent"].partition("@")[0], -1) < stop_at]
+    rows = below_limit or rows
+
     def rank(r):
         provider = r["agent"].partition("@")[0]
-        return (provider in avoid, (batch or {}).get(provider, 0),
-                by_provider[provider] + routing.fit_penalty(provider, tier), (load(r) + 1) / weight(r))
+        remaining = max(0.01, 1 - quotas.get(provider, 0) / 100)
+        score = (1 + by_provider[provider]) / remaining + routing.fit_penalty(provider, tier)
+        return (provider in avoid, (batch or {}).get(provider, 0) / remaining, score, (load(r) + 1) / weight(r))
     return min(rows, key=rank)["agent"]
 
 
@@ -441,9 +483,12 @@ def build_command(slot: str, prompt: str, cwd: str, capsule_id: Optional[str] = 
         or agent in host.get("full_agents", [])
     )
     mode = "full" if full else "auto"
-    ollama_model = model or config_manager.get("ollama_model") or "gpt-oss:120b-cloud"
+    if agent in ("claude", "ollama"):
+        model = routing.model_for(agent, routing.DEFAULT_TIER, host_name, model)
+        if not model:
+            raise ValueError("Configure an Ollama model before building its command.")
     timeout = int(config_manager.get("fleet_timeout") or 1800)
-    cmd = [part.format(prompt=prompt, model=ollama_model, timeout=timeout) for part in COMMANDS[agent][mode]]
+    cmd = [part.format(prompt=prompt, model=model, timeout=timeout) for part in COMMANDS[agent][mode]]
     cmd[1:1] = routing.model_args(agent, model)
     if not host_name:
         return [_which(cmd[0]) or cmd[0], *cmd[1:]]
@@ -494,14 +539,20 @@ def submit(
         task = item if isinstance(item, dict) else {"task": item}
         prompt = task["task"]
         tier = routing.tier_of(task.get("tier"), prompt)
-        slot = agent or pick(avoid=used, batch=batch, tier=tier)
+        override = task.get("model")
+        slot = agent
+        if slot and slot.partition("@")[0] == "ollama" and not _ollama_ready(slot, tier, override):
+            slot = None
+            override = None
+        if not slot:
+            slot = pick(avoid=used, batch=batch, tier=tier, ollama_model=override)
         if not slot:
             raise RuntimeError("No agent CLIs are available right now (none installed, or all resting).")
         job = {
             "id": uuid.uuid4().hex[:8],
             "prompt": prompt,
             "tier": tier,
-            "model_override": task.get("model"),
+            "model_override": override,
             "model_provider": slot.partition("@")[0],
             "agent": slot,
             "cwd": cwd,
@@ -552,7 +603,7 @@ def retry(job_id: str, feedback: str = "", tier: Optional[str] = None) -> Dict[s
 def mcp_retry(arguments: Dict[str, Any]) -> str:
     job = retry(arguments["job_id"], arguments.get("feedback", ""), arguments.get("tier"))
     return json.dumps({"job_id": job["id"], "agent": job["agent"], "tier": job["tier"],
-                       "model": routing.model_for(job["agent"].partition("@")[0], job["tier"]),
+                       "model": _job_model(job, job["agent"]),
                        "next": "Call check_jobs to review the result."})
 
 
@@ -725,12 +776,24 @@ def work(job_id: str):
     default_retry = False
     while slot and (slot not in job["tried"] or default_retry) and not _cancelled(job_id):
         provider = slot.partition("@")[0]
-        model = None if default_retry else (
-            job.get("model_override") if job.get("model_override") and provider == job["model_provider"]
-            else routing.model_for(provider, job["tier"], slot.partition("@")[2] or None)
-        )
-        if model and model in _rejected_models(slot):
+        model = None if default_retry else _job_model(job, slot)
+        rejected_models = _rejected_models(slot)
+        if provider == "claude" and (not model or model in rejected_models):
+            aliases = routing.DEFAULT_MODELS["claude"]
+            model = next((alias for alias in (aliases[job["tier"]], *aliases.values())
+                          if alias not in rejected_models), None)
+        elif provider != "ollama" and model in rejected_models:
             model = None
+        if ((provider == "claude" and model is None)
+                or (provider == "ollama" and not _ollama_ready(slot, job["tier"], model))):
+            if slot not in job["tried"]:
+                job["tried"].append(slot)
+            default_retry = False
+            slot = pick(exclude=job["tried"], avoid={job.get("caller")}, tier=job["tier"],
+                        ollama_model=job.get("model_override") if job["model_provider"] == "ollama" else None)
+            if slot:
+                _record_run(slot)
+            continue
         job["model"] = model
         job.update(agent=slot, status="running", started=time.time(), pid=os.getpid())
         # A remote machine fills in its own throwaway folder.
@@ -823,7 +886,7 @@ def work(job_id: str):
                 time.sleep(AUTH_RETRY_SECONDS)
                 continue
             _cool_down(slot, BROKEN_SECONDS, reason=broken)
-        elif rejected and model is not None and not default_retry:
+        elif rejected and model is not None and not default_retry and provider != "ollama":
             _reject_model(slot, model)
             default_retry = True
             _record_run(slot)
@@ -836,7 +899,8 @@ def work(job_id: str):
         tier = job["tier"]
         if not (limited or broken or rejected or code in (BUSY_EXIT, SSH_FAILED)):
             tier = _next_tier(tier)
-        slot = pick(exclude=job["tried"], avoid={job.get("caller")}, tier=tier)
+        ollama_override = job.get("model_override") if job["model_provider"] == "ollama" and tier == job["tier"] else None
+        slot = pick(exclude=job["tried"], avoid={job.get("caller")}, tier=tier, ollama_model=ollama_override)
         if slot and tier != job["tier"]:
             job.setdefault("escalated", []).append({"from": job["tier"], "to": tier, "reason": f"exit {code}"})
             job.update(tier=tier, model_override=None)
@@ -883,7 +947,7 @@ def mcp_run(arguments: Dict[str, Any], folder: str, client_name: str = "") -> st
     except Exception as e:
         return json.dumps({"error": str(e), "what_to_do": "Tell the user no helper could take the work, then do it yourself."})
     rows = [{"job_id": j["id"], "agent": j["agent"], "task": j["prompt"][:200],
-             "tier": j["tier"], "model": j.get("model_override") or routing.model_for(j["agent"].partition("@")[0], j["tier"])} for j in jobs]
+             "tier": j["tier"], "model": _job_model(j, j["agent"])} for j in jobs]
     notes = sorted({j["note"] for j in jobs if j.get("note")})
     return json.dumps({
         "jobs": rows,

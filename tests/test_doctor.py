@@ -244,6 +244,47 @@ class TestFleetDoctor(unittest.TestCase):
         self.assertIn("=== box-linux (me@10.0.0.2) ===", report)
         self.assertIn("Summary: 3 machine(s) checked", report)
 
+    def test_codex_hooks_trusted_verifies_exact_hashes_and_detects_stale_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self.assertIsNone(doctor._codex_hooks_trusted(home))
+
+            hooks_path = home / ".codex" / "hooks.json"
+            hooks_path.parent.mkdir(parents=True, exist_ok=True)
+            hooks_path.write_text(
+                json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo hi", "timeout": 5}]}]}}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(doctor._codex_hooks_trusted(home))
+
+            install.install_codex(home, "/usr/bin/python3", "code-47")
+            self.assertTrue(doctor._codex_hooks_trusted(home))
+
+            # Modifying an unrelated user hook does not affect agent-comms's own hook trust.
+            data = json.loads(hooks_path.read_text(encoding="utf-8"))
+            data["hooks"]["Stop"][0]["hooks"][0]["timeout"] = 60
+            hooks_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            self.assertTrue(doctor._codex_hooks_trusted(home))
+
+            # Modifying agent-comms's own Stop hook (at index 1) without re-approving must flag False.
+            data["hooks"]["Stop"][1]["hooks"][0]["timeout"] = 60
+            hooks_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            self.assertFalse(doctor._codex_hooks_trusted(home))
+
+            raw = _sample_local_data()
+            raw["agents"]["codex"]["hooks_trusted"] = False
+            rep = doctor.evaluate_machine(
+                name="code-47",
+                is_local=False,
+                weight=0.7,
+                local_commit="abc1234",
+                expected_install_version=install.INSTALL_VERSION,
+                raw={"name": "code-47", "ssh": "me@code-47", "reachable": True, "fallback": False, "data": raw},
+            )
+            rendered = doctor.format_report([rep])
+            self.assertIn("PROBLEM codex hooks:", rendered)
+            self.assertIn("agent-comms setup", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

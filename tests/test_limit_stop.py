@@ -411,6 +411,276 @@ class TestLimitStop(unittest.TestCase):
         self.assertIn("tick.py", ac["PreInvocation"][0]["command"])
         self.assertGreaterEqual(install.INSTALL_VERSION, 8)
 
+    def test_false_positive_tool_output_and_prose_do_not_stop(self):
+        """Tool output, user/assistant prose, and non-limit entries containing limit phrases must NEVER stop."""
+        (self.ac_dir / "limits.json").write_text(
+            json.dumps({
+                "claude": {
+                    "used_percent": 67.0,
+                    "window": "seven_day",
+                    "resets_at": 1797332400,
+                    "windows": {
+                        "five_hour": {"used_percent": 8.0, "resets_at": 1797213000},
+                        "seven_day": {"used_percent": 67.0, "resets_at": 1797332400},
+                    },
+                    "updated_at": 9995.0,
+                }
+            }),
+            encoding="utf-8",
+        )
+        (self.ac_dir / "saves.json").write_text(json.dumps({"sess-fp": 9990.0}), encoding="utf-8")
+
+        cases = [
+            # Claude tool_result containing warning text (e.g. reading tick.py or test files)
+            ("claude", {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "approaching usage limit"}],
+                },
+            }),
+            # Claude api-request-blob carrying tool_result or prompt text
+            ("claude", {
+                "type": "api-request-blob",
+                "message": {"role": "user", "content": [{"type": "text", "text": "Usage limit reached; approaching usage limit"}]},
+            }),
+            # Ordinary user prose starting with warning phrase
+            ("claude", {
+                "type": "user",
+                "message": {"role": "user", "content": "approaching usage limit — please fix tick.py"},
+            }),
+            # Ordinary assistant prose (not isApiErrorMessage)
+            ("claude", {
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Usage limit reached is the phrase matched by WARNINGS."}]},
+            }),
+            # Claude stop_hook_summary / away_summary
+            ("claude", {
+                "type": "system",
+                "subtype": "away_summary",
+                "content": "Usage limit reached in earlier turn; continuing.",
+            }),
+            # Claude non-rate-limit API error (authentication_failed)
+            ("claude", {
+                "type": "assistant",
+                "isApiErrorMessage": True,
+                "error": "authentication_failed",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Invalid API key"}]},
+            }),
+            # Tool output containing fake Codex rate_limits JSON string at 99%
+            ("codex", {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "output": '{"rate_limits": {"primary": {"used_percent": 99.0}}} approaching usage limit',
+                },
+            }),
+            # agy generic tool output containing RESOURCE_EXHAUSTED
+            ("agy", {
+                "type": "GENERIC",
+                "content": "RESOURCE_EXHAUSTED: test fixture output",
+            }),
+        ]
+
+        for idx, (agent, entry) in enumerate(cases):
+            with self.subTest(idx=idx, agent=agent, etype=entry.get("type")):
+                transcript = self.home / f"fp_{idx}.jsonl"
+                transcript.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+                payload = {
+                    "session_id": "sess-fp",
+                    "conversationId": "sess-fp",
+                    "cwd": str(self.cwd),
+                    "transcript_path": str(transcript),
+                    "hookEventName": "PostInvocation",
+                }
+                resp, popen, _ = self._run_tick(agent, payload, now=10000.0)
+                self.assertEqual(resp, {}, f"Unexpected stop for false-positive case {idx}: {resp}")
+                self.assertEqual(popen.call_count, 0)
+                self.assertFalse((self.ac_dir / "limit_stops.json").exists())
+
+    def test_claude_reset_and_stale_system_warning_do_not_retrigger_after_resume(self):
+        """Reproduces session 71604efd: old Usage limit reached before reset must not stop after reset at 67%."""
+        now = 1797195072.0  # 2026-12-13T20:51:12Z (72s after 5h reset)
+        (self.ac_dir / "limits.json").write_text(
+            json.dumps({
+                "claude": {
+                    "used_percent": 67.0,
+                    "window": "seven_day",
+                    "resets_at": 1797332400,
+                    "windows": {
+                        "five_hour": {"used_percent": 8.0, "resets_at": 1797213000},
+                        "seven_day": {"used_percent": 67.0, "resets_at": 1797332400},
+                    },
+                    "updated_at": now - 10.0,
+                }
+            }),
+            encoding="utf-8",
+        )
+        (self.ac_dir / "saves.json").write_text(json.dumps({"71604efd": now - 5.0}), encoding="utf-8")
+
+        transcript = self.home / "71604efd.jsonl"
+        transcript.write_text(
+            "\n".join([
+                json.dumps({
+                    "type": "user",
+                    "isMeta": True,
+                    "usageLimitNote": "wrap_up",
+                    "timestamp": "2026-12-13T18:14:12.585Z",
+                    "message": {"role": "user", "content": "[Usage limit reached; a short grace allowance remains]"},
+                }),
+                json.dumps({
+                    "type": "system",
+                    "subtype": "informational",
+                    "level": "notice",
+                    "timestamp": "2026-12-13T18:14:26.145Z",
+                    "content": "Usage limit reached · continuing automatically at 12:50pm · esc to cancel",
+                }),
+                json.dumps({
+                    "type": "system",
+                    "subtype": "informational",
+                    "level": "notice",
+                    "timestamp": "2026-12-13T20:50:56.649Z",
+                    "content": "Usage limit reset · continuing automatically",
+                }),
+                json.dumps({
+                    "type": "user",
+                    "isMeta": True,
+                    "usageLimitNote": "release",
+                    "timestamp": "2026-12-13T20:50:56.863Z",
+                    "message": {"role": "user", "content": "[Earlier usage-limit notes no longer apply.]"},
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        resp, popen, _ = self._run_tick(
+            "claude",
+            {"session_id": "71604efd", "cwd": str(self.cwd), "transcript_path": str(transcript)},
+            now=now,
+        )
+        self.assertEqual(resp, {})
+        self.assertEqual(popen.call_count, 0)
+        self.assertFalse((self.ac_dir / "limit_stops.json").exists())
+
+        # Even without an explicit reset entry, a warning older than WARNING_MAX_AGE is ignored.
+        stale_only = self.home / "stale_warning.jsonl"
+        stale_only.write_text(
+            json.dumps({
+                "type": "system",
+                "subtype": "informational",
+                "timestamp": "2026-12-13T18:14:26.145Z",
+                "content": "Usage limit reached · continuing automatically at 12:50pm · esc to cancel",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        resp2, _, _ = self._run_tick(
+            "claude",
+            {"session_id": "71604efd", "cwd": str(self.cwd), "transcript_path": str(stale_only)},
+            now=now,
+        )
+        self.assertEqual(resp2, {})
+
+    def test_genuine_claude_system_and_api_error_limit_messages_stop_and_record_signal(self):
+        """A real provider limit system/API-error entry stops and records signal + warning window (not seven_day 67%)."""
+        now = 1797195072.0
+        (self.ac_dir / "limits.json").write_text(
+            json.dumps({
+                "claude": {
+                    "used_percent": 67.0,
+                    "window": "seven_day",
+                    "resets_at": 1797332400,
+                    "windows": {"seven_day": {"used_percent": 67.0, "resets_at": 1797332400}},
+                    "updated_at": now - 5.0,
+                }
+            }),
+            encoding="utf-8",
+        )
+
+        # 1. Genuine Claude system informational notice -> stops with signal='transcript_warning', window='claude:warning'.
+        sys_transcript = self.home / "claude_sys_warn.jsonl"
+        sys_transcript.write_text(
+            json.dumps({
+                "type": "system",
+                "subtype": "informational",
+                "level": "notice",
+                "timestamp": "2026-12-13T20:51:05.000Z",
+                "content": "Approaching your usage limit",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        resp, popen, proc = self._run_tick(
+            "claude",
+            {"session_id": "sess-real-sys", "cwd": str(self.cwd), "transcript_path": str(sys_transcript)},
+            now=now,
+        )
+        self.assertIs(resp.get("continue"), False)
+        self.assertEqual(popen.call_count, 1)
+        proc.wait.assert_called_once()
+        stops = json.loads((self.ac_dir / "limit_stops.json").read_text(encoding="utf-8"))
+        self.assertIn("sess-real-sys|claude:warning", stops)
+        self.assertNotIn("sess-real-sys|claude:seven_day:1797332400", stops)
+        self.assertEqual(stops["sess-real-sys|claude:warning"]["signal"], "transcript_warning")
+        self.assertEqual(stops["sess-real-sys|claude:warning"]["warning_source"], "system")
+
+        # Later, when seven_day genuinely hits 96%, it STILL stops cleanly and records signal='limits_json'.
+        (self.ac_dir / "limits.json").write_text(
+            json.dumps({
+                "claude": {
+                    "used_percent": 96.0,
+                    "window": "seven_day",
+                    "resets_at": 1797332400,
+                    "windows": {"seven_day": {"used_percent": 96.0, "resets_at": 1797332400}},
+                    "updated_at": now + 10.0,
+                }
+            }),
+            encoding="utf-8",
+        )
+        resp_num, _, _ = self._run_tick(
+            "claude",
+            {"session_id": "sess-real-sys", "cwd": str(self.cwd), "transcript_path": str(sys_transcript)},
+            now=now + 15.0,
+        )
+        self.assertIs(resp_num.get("continue"), False)
+        stops = json.loads((self.ac_dir / "limit_stops.json").read_text(encoding="utf-8"))
+        self.assertIn("sess-real-sys|claude:seven_day:1797332400", stops)
+        self.assertEqual(stops["sess-real-sys|claude:seven_day:1797332400"]["signal"], "limits_json")
+        self.assertEqual(stops["sess-real-sys|claude:seven_day:1797332400"]["used_percent"], 96.0)
+
+        # 2. Genuine Claude isApiErrorMessage=True rate_limit entry -> stops and records warning_source='api_error'.
+        api_transcript = self.home / "claude_api_err.jsonl"
+        api_transcript.write_text(
+            json.dumps({
+                "type": "assistant",
+                "isApiErrorMessage": True,
+                "error": "rate_limit",
+                "apiError": "usage_limit_reached",
+                "apiErrorStatus": 429,
+                "timestamp": "2026-12-13T20:51:10.000Z",
+                "quotaLimits": {"status": "rejected", "resetsAt": int(now) + 3600, "rateLimitType": "five_hour"},
+                "message": {
+                    "model": "<synthetic>",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "You've hit your session limit · resets 11pm"}],
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+        # Drop seven_day back to 50% so only the API error triggers.
+        (self.ac_dir / "limits.json").write_text(
+            json.dumps({"claude": {"used_percent": 50.0, "window": "seven_day", "resets_at": 1797332400, "updated_at": now}}),
+            encoding="utf-8",
+        )
+        resp_api, _, _ = self._run_tick(
+            "claude",
+            {"session_id": "sess-api-err", "cwd": str(self.cwd), "transcript_path": str(api_transcript)},
+            now=now,
+        )
+        self.assertIs(resp_api.get("continue"), False)
+        stops = json.loads((self.ac_dir / "limit_stops.json").read_text(encoding="utf-8"))
+        expected_key = f"sess-api-err|claude:warning:{int(now) + 3600}"
+        self.assertIn(expected_key, stops)
+        self.assertEqual(stops[expected_key]["signal"], "transcript_warning")
+        self.assertEqual(stops[expected_key]["warning_source"], "api_error")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,10 +8,14 @@ in minutes weighted by tier cost, which is what the runner balances providers on
 
 from __future__ import annotations
 
+import json
 import re
+import time
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from agent_comms.config import config_manager
+from agent_comms.fleet import tick
 
 TIERS = ("light", "standard", "heavy")
 DEFAULT_TIER = "standard"
@@ -22,6 +26,8 @@ COST = {"light": 0.25, "standard": 0.6, "heavy": 1.0}
 
 # Override any of these with the `fleet_models` setting, e.g. {"codex": {"heavy": "gpt-6.2-astra"}}.
 # An empty or missing model means "use that CLI's own default".
+# Verified on this Mac: Claude stream-json initialize lists the three subscription aliases;
+# codex debug models and agy models list the exact IDs below (2026-12-13).
 DEFAULT_MODELS: Dict[str, Dict[str, str]] = {
     "claude": {"light": "haiku", "standard": "sonnet", "heavy": "opus"},
     "codex": {"light": "gpt-6-luna", "standard": "gpt-6.2-sol", "heavy": "gpt-6.2-astra"},
@@ -90,7 +96,7 @@ def tier_of(tier: Optional[str], task: str) -> str:
     return tier if tier in TIERS else classify(task)
 
 
-def model_for(agent: str, tier: str, host: Optional[str] = None) -> Optional[str]:
+def model_for(agent: str, tier: str, host: Optional[str] = None, override: Optional[str] = None) -> Optional[str]:
     """The model `agent` (provider name, no @host) should run for `tier`, or None for its default."""
     models = {**DEFAULT_MODELS.get(agent, {}), **((config_manager.get("fleet_models") or {}).get(agent) or {})}
     if host:
@@ -98,7 +104,85 @@ def model_for(agent: str, tier: str, host: Optional[str] = None) -> Optional[str
             if machine["name"] == host:
                 models.update((machine.get("models") or {}).get(agent) or {})
                 break
-    return models.get(tier) or None
+    model = override or models.get(tier) or None
+    if agent == "claude" and model not in DEFAULT_MODELS["claude"].values():
+        return DEFAULT_MODELS["claude"].get(tier, "sonnet")
+    if agent == "ollama":
+        return model or config_manager.get("ollama_model")
+    return model
+
+
+def quota_percentages() -> Dict[str, float]:
+    """Highest unexpired window from each provider's latest snapshot, shared by all hosts."""
+    try:
+        data = json.loads((config_manager.config_dir / "limits.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    quotas = {}
+    now = time.time()
+    for provider, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        updated = tick._to_float(entry.get("updated_at"))
+        if updated is None or not 0 <= now - updated <= 6 * 3600:
+            continue
+        groups = entry.get("groups")
+        targets = groups.values() if isinstance(groups, dict) and groups else [entry]
+        for target in targets:
+            if not isinstance(target, dict):
+                continue
+            windows = target.get("windows") or {"default": target}
+            percent, _ = tick._extract_best_window(windows, now)
+            if percent is not None and 0 <= percent <= 100:
+                quotas[provider] = max(percent, quotas.get(provider, 0))
+    if "codex" not in quotas:
+        percent = codex_session_percent(now)
+        if percent is not None:
+            quotas["codex"] = percent
+    return quotas
+
+
+def codex_session_percent(now: float, sessions: Optional[Path] = None) -> Optional[float]:
+    """Codex writes no limits.json entry, but every rollout logs its rate_limits; read the newest one."""
+    sessions = sessions or Path.home() / ".codex" / "sessions"
+    newest = []
+    for days in (0, 1):
+        day = sessions / time.strftime("%Y/%m/%d", time.localtime(now - days * 86400))
+        try:
+            newest += [p for p in day.iterdir() if p.suffix == ".jsonl"]
+        except OSError:
+            pass
+    newest = [p for p in newest if now - _mtime(p) <= 6 * 3600]
+    for path in sorted(newest, key=_mtime, reverse=True)[:3]:
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 256 * 1024))
+                lines = f.read().decode("utf-8", "ignore").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if '"rate_limits"' not in line:
+                continue
+            try:
+                rl = (json.loads(line).get("payload") or {}).get("rate_limits")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(rl, dict):
+                percent, _ = tick._extract_best_window(rl, now)
+                if percent is not None and 0 <= percent <= 100:
+                    return percent
+    return None
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def model_args(agent: str, model: Optional[str]) -> List[str]:

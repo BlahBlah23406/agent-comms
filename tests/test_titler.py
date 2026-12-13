@@ -352,3 +352,18 @@ class TestTitler(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTitlerLoginGuard(unittest.TestCase):
+    def test_skips_clis_not_set_up_in_this_home(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from agent_comms.fleet import titler
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(titler.runner, "_which", return_value="/bin/true"):
+            self.assertIsNone(titler.pick_agent("auto"))
+            self.assertIsNone(titler.pick_agent("agy"))
+            (Path(home) / ".codex").mkdir()
+            (Path(home) / ".codex" / "auth.json").write_text("{}")
+            self.assertEqual(titler.pick_agent("auto"), "codex")

@@ -110,25 +110,13 @@ def _check_agent_local(name: str, is_windows: bool) -> Dict[str, Any]:
     return info
 
 
-def _codex_hooks_trusted() -> Optional[bool]:
-    """Whether Codex approved the agent-comms hooks; None if they aren't installed.
+def _codex_hooks_trusted(home: Optional[Path] = None) -> Optional[bool]:
+    """Whether Codex approved all agent-comms hooks with matching trusted_hash; None if not installed.
 
-    Codex only runs hooks the user approved once in its hooks browser; the approval
-    lands in config.toml as [hooks.state."<path>/hooks.json:stop:..."] trusted_hash.
+    Codex only runs hooks whose current definition matches `[hooks.state."<path>/hooks.json:<event>:..."]`
+    `trusted_hash` in `~/.codex/config.toml`; editing `hooks.json` voids stale hashes.
     """
-    home = Path.home() / ".codex"
-    try:
-        hooks = (home / "hooks.json").read_text(encoding="utf-8")
-    except OSError:
-        return None
-    if "agent_comms" not in hooks:
-        return None
-    try:
-        cfg = (home / "config.toml").read_text(encoding="utf-8")
-    except OSError:
-        return False
-    return any("hooks.json:stop:" in line and line.lstrip().startswith("[hooks.state.")
-               for line in cfg.splitlines())
+    return install.approve_codex_hooks(home or Path.home(), check_only=True)
 
 
 def collect_local(agents: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -471,7 +459,7 @@ def evaluate_machine(
                 items.append(_item(
                     "PROBLEM", "codex hooks",
                     "agent-comms hooks not approved, so Codex chats never save capsules",
-                    f"on {target_label} start `codex`, type /hooks and approve the agent-comms Stop and PostToolUse hooks",
+                    f"run 'agent-comms setup' on {target_label} (or start `codex`, type /hooks and approve the agent-comms Stop and PostToolUse hooks)",
                 ))
 
         if agent_name == "agy":

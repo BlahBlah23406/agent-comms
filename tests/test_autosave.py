@@ -42,6 +42,7 @@ class TestAutosave(unittest.TestCase):
         self.temp_dir = Path(self._tmp.name)
         self.enterContext(capsule_sandbox(self.temp_dir / "home"))
         self.enterContext(patch.object(titler.runner, "_which", return_value="agy"))
+        self.enterContext(patch.object(titler, "_logged_in", return_value=True))
         self.cfg_dir = self.temp_dir / "config"
         self.cfg_dir.mkdir()
         self.capsules_dir = self.temp_dir / "capsules"
@@ -410,6 +411,68 @@ class TestAutosave(unittest.TestCase):
         self.assertEqual(c_with.summary, "Model field summary.")
         self.assertEqual(c_with.extra_metadata["summary"], "Model field summary.")
         self.assertEqual(titler.get_capsule_summary(c_with), "Model field summary.")
+
+    def test_huge_and_non_utf8_transcript_fast_and_preserves_goal_and_reply(self):
+        big_path = self.temp_dir / "huge.jsonl"
+        first_line = json.dumps({"role": "user", "content": "Build the orbital thruster telemetry parser"}) + "\n"
+        filler_line = json.dumps({"role": "assistant", "content": "x" * 4000}) + "\n"
+        last_line = json.dumps({"role": "assistant", "content": "Telemetry parser complete and verified."}) + "\n"
+        # Exceed MAX_TRANSCRIPT_BYTES (~5 MB) with non-UTF8 bytes embedded in the middle.
+        with open(big_path, "wb") as f:
+            f.write(first_line.encode("utf-8"))
+            chunk = filler_line.encode("utf-8")
+            for _ in range(1300):
+                f.write(chunk)
+            f.write(b"\xff\xfe\x80invalid-utf8-line\n")
+            f.write(last_line.encode("utf-8"))
+
+        t0 = time.monotonic()
+        with self._clean_env(), patch.object(config_manager, "config_dir", self.cfg_dir), patch.object(
+            config_manager, "get", return_value=None
+        ), patch.object(titler, "pick_agent", return_value=None):
+            cap = autosave(
+                {"cwd": str(self.cwd), "session_id": "huge-sess", "transcript_path": str(big_path)},
+                agent="claude",
+                store=self.store,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertIsNotNone(cap)
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(cap.task_graph.goal, "Build the orbital thruster telemetry parser")
+        self.assertEqual(cap.executive_summary, "Telemetry parser complete and verified.")
+
+    def test_corrupt_turns_and_slow_storage_server_do_not_block_or_crash(self):
+        (self.cfg_dir / "turns.json").write_text('{"slow-sess": "not-an-int"}', encoding="utf-8")
+        remote_store = CapsuleStore(base_dir=self.capsules_dir, storage_url="http://127.0.0.1:9999")
+
+        def hanging_upload(self_provider, capsule):
+            time.sleep(10.0)
+            return "storage://http://127.0.0.1:9999/capsules/x"
+
+        def fake_cfg(k, default=None):
+            if k == "auto_sync_storage":
+                return True
+            if k == "capsule_titler":
+                return "off"
+            return default
+
+        with self._clean_env(), patch.object(config_manager, "config_dir", self.cfg_dir), patch.object(
+            config_manager, "get", side_effect=fake_cfg
+        ), patch.object(autosave_mod, "SAVE_SYNC_TIMEOUT", 0.3), patch(
+            "agent_comms.capsule.store.StorageServerProvider.upload", new=hanging_upload
+        ):
+            t0 = time.monotonic()
+            cap = autosave(
+                {"cwd": str(self.cwd), "session_id": "slow-sess", "prompt": "Test slow sync"},
+                agent="claude",
+                store=remote_store,
+            )
+            elapsed = time.monotonic() - t0
+
+        self.assertIsNotNone(cap)
+        self.assertLess(elapsed, 2.0)
+        # Local capsule file was still written before the hanging upload timed out.
+        self.assertEqual(len(list(self.capsules_dir.glob(f"*_{cap.capsule_id}.json"))), 1)
 
 
 if __name__ == "__main__":

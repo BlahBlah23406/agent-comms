@@ -1,3 +1,5 @@
+import json
+import time
 import unittest
 from unittest.mock import patch
 
@@ -67,11 +69,11 @@ class TestRouting(unittest.TestCase):
             self.assertIsNone(routing.model_for("gemini", "standard"))
             self.assertIsNone(routing.model_for("ollama", "heavy"))
 
-        override = {"claude": {"heavy": "claude-custom-opus", "light": ""}, "gemini": {"light": "gemini-flash"}}
+        override = {"claude": {"heavy": "fable", "light": ""}, "gemini": {"light": "gemini-flash"}}
         with patch.object(routing.config_manager, "get", side_effect=lambda k, default=None: override if k == "fleet_models" else default):
-            self.assertEqual(routing.model_for("claude", "heavy"), "claude-custom-opus")
+            self.assertEqual(routing.model_for("claude", "heavy"), "opus")
             self.assertEqual(routing.model_for("claude", "standard"), "sonnet")
-            self.assertIsNone(routing.model_for("claude", "light"))
+            self.assertEqual(routing.model_for("claude", "light"), "haiku")
             self.assertEqual(routing.model_for("gemini", "light"), "gemini-flash")
 
     def test_model_args(self):
@@ -120,3 +122,22 @@ class TestRouting(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCodexSessionPercent(unittest.TestCase):
+    def test_reads_newest_rollout_and_ignores_junk(self):
+        import tempfile
+        from pathlib import Path
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            day = Path(d) / time.strftime("%Y/%m/%d", time.localtime(now))
+            day.mkdir(parents=True)
+            rl = {"primary": {"used_percent": 81.0, "resets_at": now + 3600},
+                  "secondary": {"used_percent": 40.0, "resets_at": now + 86400}}
+            (day / "rollout-a.jsonl").write_text(
+                "not json\n" + json.dumps({"payload": {"rate_limits": rl}}) + "\n{\"rate_limits\": broken\n")
+            self.assertEqual(routing.codex_session_percent(now, Path(d)), 81.0)
+            expired = {"primary": {"used_percent": 99.0, "resets_at": now - 60}}
+            (day / "rollout-a.jsonl").write_text(json.dumps({"payload": {"rate_limits": expired}}))
+            self.assertIsNone(routing.codex_session_percent(now, Path(d)))
+            self.assertIsNone(routing.codex_session_percent(now, Path(d) / "missing"))

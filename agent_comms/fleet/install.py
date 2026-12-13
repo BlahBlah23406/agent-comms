@@ -8,12 +8,16 @@ the autosave hook, the MCP server, and a short instructions block.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 START = "<!-- agent-comms:start -->"
 END = "<!-- agent-comms:end -->"
@@ -171,6 +175,7 @@ def install_codex(home: Path, python: str, alias: str):
     _set_hook(data.setdefault("hooks", {}), "Stop", hook_command(python, "codex"))
     _set_hook(data["hooks"], "PostToolUse", tick_command(python, "codex"), matcher="*")
     _write_json(hooks_path, data)
+    approve_codex_hooks(home)
 
     config = home / ".codex" / "config.toml"
     text = config.read_text(encoding="utf-8") if config.exists() else ""
@@ -185,6 +190,349 @@ def install_codex(home: Path, python: str, alias: str):
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(text, encoding="utf-8")
     return hooks_path
+
+
+CODEX_HOOK_EVENT_LABELS: Dict[str, str] = {
+    "PreModelRequest": "pre_model_request",
+    "PostModelRequest": "post_model_request",
+    "PreToolUse": "pre_tool_use",
+    "PermissionRequest": "permission_request",
+    "PostToolUse": "post_tool_use",
+    "PreCompact": "pre_compact",
+    "PostCompact": "post_compact",
+    "SessionStart": "session_start",
+    "SessionEnd": "session_end",
+    "UserPromptSubmit": "user_prompt_submit",
+    "SubagentStart": "subagent_start",
+    "SubagentStop": "subagent_stop",
+    "Stop": "stop",
+    "Interrupt": "interrupt",
+}
+
+CODEX_HOOK_EVENTS_WITH_MATCHERS = frozenset({
+    "PreToolUse",
+    "PermissionRequest",
+    "PostToolUse",
+    "PreCompact",
+    "PostCompact",
+    "SessionStart",
+    "SessionEnd",
+    "SubagentStart",
+    "SubagentStop",
+})
+
+CODEX_HOOK_EVENTS_WITH_CONTEXT_LIMIT = frozenset({
+    "PreToolUse",
+    "PostToolUse",
+    "SessionStart",
+    "UserPromptSubmit",
+    "SubagentStart",
+})
+
+
+def _codex_hooks_path_str(hooks_path: Path) -> str:
+    """Normalize hooks.json path the same way codex-rs AbsolutePathBuf::from_absolute_path does."""
+    raw = os.path.abspath(str(hooks_path))
+    if raw.startswith("\\\\?\\UNC\\") or raw.startswith("\\\\.\\UNC\\"):
+        return "\\\\" + raw[8:]
+    if (raw.startswith("\\\\?\\") or raw.startswith("\\\\.\\")) and len(raw) >= 7 and raw[5] == ":":
+        return raw[4:]
+    return raw
+
+
+def _codex_effective_command(handler: Dict[str, Any], is_windows: bool) -> Optional[str]:
+    cmd: Any = None
+    if is_windows:
+        if handler.get("commandWindows") is not None:
+            cmd = handler.get("commandWindows")
+        elif handler.get("command_windows") is not None:
+            cmd = handler.get("command_windows")
+    if cmd is None:
+        cmd = handler.get("command")
+    if not isinstance(cmd, str) or not cmd.strip():
+        return None
+    return cmd
+
+
+def _is_agent_comms_hook_handler(handler: Any, *, is_windows: bool = False) -> bool:
+    if not isinstance(handler, dict) or handler.get("type") != "command":
+        return False
+    cmd = _codex_effective_command(handler, is_windows)
+    if cmd is None:
+        return False
+    return "agent_comms" in cmd or "agent-comms" in cmd
+
+
+def codex_hook_trusted_hash(
+    event_name: str,
+    matcher: Optional[str],
+    handler: Dict[str, Any],
+    *,
+    is_windows: Optional[bool] = None,
+) -> str:
+    """Compute Codex's `sha256:<hex>` trusted_hash for one command hook handler.
+
+    Matches `hook_hash` in `codex-rs/hooks/src/engine/discovery.rs` and `version_for_toml`
+    in `codex-rs/config/src/fingerprint.rs` across Codex CLI 0.167+.
+    """
+    if event_name not in CODEX_HOOK_EVENT_LABELS:
+        raise ValueError(f"Unsupported Codex hook event: {event_name!r}")
+    win = (os.name == "nt") if is_windows is None else is_windows
+    cmd = _codex_effective_command(handler, win)
+    if cmd is None:
+        raise ValueError("Codex command hook handler must have a non-empty command")
+
+    raw_timeout = handler.get("timeout")
+    if event_name in ("SessionEnd", "Interrupt"):
+        t = 1 if raw_timeout is None else int(raw_timeout)
+        timeout_sec = min(max(t, 1), 3)
+    else:
+        t = 600 if raw_timeout is None else int(raw_timeout)
+        timeout_sec = max(t, 1)
+
+    norm_handler: Dict[str, Any] = {
+        "async": bool(handler.get("async", False)),
+        "command": cmd,
+        "timeout": timeout_sec,
+        "type": "command",
+    }
+    if handler.get("statusMessage") is not None:
+        norm_handler["statusMessage"] = handler["statusMessage"]
+    if handler.get("onFailure") is not None:
+        norm_handler["onFailure"] = handler["onFailure"]
+    if bool(handler.get("includeWorkspaceRoots", False)):
+        norm_handler["includeWorkspaceRoots"] = True
+    limit = handler.get("additionalContextLimit")
+    if limit is not None and event_name in CODEX_HOOK_EVENTS_WITH_CONTEXT_LIMIT and int(limit) != 2500:
+        norm_handler["additionalContextLimit"] = int(limit)
+
+    identity: Dict[str, Any] = {
+        "event_name": CODEX_HOOK_EVENT_LABELS[event_name],
+        "hooks": [norm_handler],
+    }
+    if event_name in CODEX_HOOK_EVENTS_WITH_MATCHERS and matcher is not None:
+        identity["matcher"] = matcher
+
+    serialized = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return "sha256:" + hashlib.sha256(serialized).hexdigest()
+
+
+def codex_agent_comms_hook_hashes(
+    hooks_path: Path,
+    *,
+    is_windows: Optional[bool] = None,
+    key_source: Optional[str] = None,
+) -> Dict[str, str]:
+    """Return `{state_key: trusted_hash}` for agent-comms's own hook handlers in `hooks_path`."""
+    if not hooks_path.is_file():
+        return {}
+    data = _read_json(hooks_path)
+    if not isinstance(data, dict):
+        return {}
+    events = data.get("hooks")
+    if not isinstance(events, dict):
+        return {}
+
+    win = (os.name == "nt") if is_windows is None else is_windows
+    source = key_source if key_source is not None else _codex_hooks_path_str(hooks_path)
+    expected: Dict[str, str] = {}
+    for event_name, groups in events.items():
+        if event_name not in CODEX_HOOK_EVENT_LABELS or not isinstance(groups, list):
+            continue
+        event_label = CODEX_HOOK_EVENT_LABELS[event_name]
+        for group_index, group in enumerate(groups):
+            if not isinstance(group, dict):
+                continue
+            raw_matcher = group.get("matcher")
+            matcher = raw_matcher if isinstance(raw_matcher, str) else None
+            handlers = group.get("hooks")
+            if not isinstance(handlers, list):
+                continue
+            for handler_index, handler in enumerate(handlers):
+                if not _is_agent_comms_hook_handler(handler, is_windows=win):
+                    continue
+                key = f"{source}:{event_label}:{group_index}:{handler_index}"
+                expected[key] = codex_hook_trusted_hash(
+                    event_name, matcher, handler, is_windows=win
+                )
+    return expected
+
+
+def _codex_hooks_state_satisfied(text: str, expected: Dict[str, str]) -> bool:
+    if not expected:
+        return True
+    if not text.strip():
+        return False
+    try:
+        parsed = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return False
+    hooks_tbl = parsed.get("hooks")
+    if not isinstance(hooks_tbl, dict):
+        return False
+    state_tbl = hooks_tbl.get("state")
+    if not isinstance(state_tbl, dict):
+        return False
+    for key, expected_hash in expected.items():
+        entry = state_tbl.get(key)
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("trusted_hash") != expected_hash:
+            return False
+        if entry.get("enabled") is False:
+            return False
+    return True
+
+
+def _find_hooks_state_section(text: str, target_key: str) -> Optional[tuple[int, int, int]]:
+    """Locate `[hooks.state.<target_key>]` in `text`, returning `(header_start, body_start, body_end)`."""
+    for m in re.finditer(r"(?m)^[ \t]*\[hooks\.state\.[^\n]+\][ \t]*(?:#[^\n]*)?$", text):
+        try:
+            parsed = tomllib.loads(m.group(0))
+        except tomllib.TOMLDecodeError:
+            continue
+        state_tbl = parsed.get("hooks", {}).get("state", {})
+        if isinstance(state_tbl, dict) and list(state_tbl.keys()) == [target_key]:
+            body_start = m.end()
+            next_hdr = re.search(r"(?m)^[ \t]*\[", text[body_start:])
+            body_end = body_start + next_hdr.start() if next_hdr else len(text)
+            return m.start(), body_start, body_end
+    return None
+
+
+def _drop_inline_hooks_state_key(text: str, target_key: str) -> str:
+    """Remove an inline `<target_key> = { ... }` line inside a bare `[hooks.state]` table, if any."""
+    for m in re.finditer(r"(?m)^[ \t]*\[hooks\.state\][ \t]*(?:#[^\n]*)?$", text):
+        body_start = m.end()
+        next_hdr = re.search(r"(?m)^[ \t]*\[", text[body_start:])
+        body_end = body_start + next_hdr.start() if next_hdr else len(text)
+        body = text[body_start:body_end]
+        kept_lines: List[str] = []
+        changed = False
+        for line in body.splitlines(keepends=True):
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                try:
+                    cand = tomllib.loads("[hooks.state]\n" + line)
+                    st = cand.get("hooks", {}).get("state", {})
+                    if isinstance(st, dict) and target_key in st:
+                        changed = True
+                        continue
+                except tomllib.TOMLDecodeError:
+                    pass
+            kept_lines.append(line)
+        if changed:
+            return text[:body_start] + "".join(kept_lines) + text[body_end:]
+    return text
+
+
+def codex_hook_approvals(
+    text: str,
+    hooks_path: Path,
+    *,
+    is_windows: Optional[bool] = None,
+    key_source: Optional[str] = None,
+) -> str:
+    """Write `[hooks.state]` trusted_hash approvals for agent-comms's own hooks only, preserving all other TOML."""
+    expected = codex_agent_comms_hook_hashes(hooks_path, is_windows=is_windows, key_source=key_source)
+    if not expected or _codex_hooks_state_satisfied(text, expected):
+        return text
+
+    new_blocks: List[str] = []
+    for key, expected_hash in expected.items():
+        loc = _find_hooks_state_section(text, key)
+        if loc is not None:
+            _, body_start, body_end = loc
+            section = text[body_start:body_end]
+            section = re.sub(
+                r"(?m)^[ \t]*enabled[ \t]*=[ \t]*false\b(?:[ \t]*#[^\n]*)?\n?",
+                "",
+                section,
+            )
+            if re.search(r"(?m)^[ \t]*trusted_hash[ \t]*=", section):
+                section = re.sub(
+                    r"(?m)^([ \t]*)trusted_hash[ \t]*=[^\n]*",
+                    lambda mm, h=expected_hash: f'{mm.group(1)}trusted_hash = "{h}"',
+                    section,
+                    count=1,
+                )
+            else:
+                prefix = f'\ntrusted_hash = "{expected_hash}"'
+                section = prefix + (section if section.startswith("\n") else "\n" + section)
+            text = text[:body_start] + section + text[body_end:]
+        else:
+            text = _drop_inline_hooks_state_key(text, key)
+            quoted_key = json.dumps(key, ensure_ascii=False)
+            new_blocks.append(f'[hooks.state.{quoted_key}]\ntrusted_hash = "{expected_hash}"')
+
+    if new_blocks:
+        joined = "\n\n".join(new_blocks)
+        state_headers = list(
+            re.finditer(r"(?m)^[ \t]*\[hooks\.state(?:\.[^\n]+)?\][ \t]*(?:#[^\n]*)?$", text)
+        )
+        if state_headers:
+            last_end = state_headers[-1].end()
+            next_hdr = re.search(r"(?m)^[ \t]*\[", text[last_end:])
+            if next_hdr:
+                insert_at = last_end + next_hdr.start()
+                before = text[:insert_at].rstrip("\n")
+                after = text[insert_at:].lstrip("\n")
+                text = f"{before}\n\n{joined}\n\n{after}"
+            else:
+                text = text.rstrip("\n") + f"\n\n{joined}\n"
+        elif text.strip():
+            text = text.rstrip("\n") + f"\n\n{joined}\n"
+        else:
+            text = f"{joined}\n"
+
+    return text
+
+
+def approve_codex_hooks(
+    home: Path,
+    *,
+    check_only: bool = False,
+    is_windows: Optional[bool] = None,
+) -> Optional[bool]:
+    """Approve (or check when `check_only=True`) agent-comms's own Codex hooks in `home/.codex/config.toml`.
+
+    Returns `None` if agent-comms hooks are not present in `hooks.json`.
+    When `check_only=False` and an existing `config.toml` is modified, writes `config.toml.bak` first.
+    """
+    codex_dir = home / ".codex"
+    hooks_path = codex_dir / "hooks.json"
+    expected = codex_agent_comms_hook_hashes(hooks_path, is_windows=is_windows)
+    if not expected:
+        return None
+
+    config_path = codex_dir / "config.toml"
+    existed = config_path.exists()
+    if existed:
+        try:
+            old_text = config_path.read_text(encoding="utf-8")
+        except OSError:
+            if check_only:
+                return False
+            raise
+    else:
+        if check_only:
+            return False
+        old_text = ""
+
+    already_ok = _codex_hooks_state_satisfied(old_text, expected)
+    if check_only:
+        return already_ok
+    if already_ok and existed:
+        return True
+
+    new_text = codex_hook_approvals(old_text, hooks_path, is_windows=is_windows)
+    codex_dir.mkdir(parents=True, exist_ok=True)
+    if existed and new_text != old_text:
+        backup_path = config_path.with_name(config_path.name + ".bak")
+        shutil.copy2(config_path, backup_path)
+    if new_text != old_text or not existed:
+        config_path.write_text(new_text, encoding="utf-8")
+    return True
 
 
 CODEX_OPTIONS = [
@@ -284,12 +632,14 @@ def install_all(home: Path, alias: str, peers: List[str], python: str = sys.exec
 
 
 # Bump when GUIDANCE, hooks or Codex options change, so existing installs pick them up.
-INSTALL_VERSION = 8
+INSTALL_VERSION = 9
 
 
 def refresh_if_outdated(python: str = sys.executable) -> bool:
     """Re-installs the instructions, hooks and Codex options after an update (git pull), so every
     user and every chat gets the current behaviour without running setup again."""
+    if os.environ.get("AGENT_COMMS_HELPER"):
+        return False
     from agent_comms.config import config_manager
     if config_manager.get("install_version") == INSTALL_VERSION:
         return False

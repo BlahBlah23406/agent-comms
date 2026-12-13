@@ -301,12 +301,26 @@ def pick_agent(setting: Optional[str] = None) -> Optional[str]:
         return None
     if choice in ("", "auto"):
         for agent in TITLER_ORDER:
-            if agent in runner.COMMANDS and runner._which(agent):
+            if agent in runner.COMMANDS and runner._which(agent) and _logged_in(agent):
                 return agent
         return None
-    if choice in runner.COMMANDS and runner._which(choice):
+    if choice in runner.COMMANDS and runner._which(choice) and _logged_in(choice):
         return choice
     return None
+
+
+# A CLI started under a HOME it was never set up in (a test's temp home, a service account)
+# opens a browser sign-in pop-up on the user's screen, so only use CLIs set up in this HOME.
+LOGIN_MARKERS = {
+    "agy": (".gemini/antigravity-cli", ".gemini/config"),
+    "codex": (".codex/auth.json",),
+    "claude": (".claude.json", ".claude/.credentials.json"),
+}
+
+
+def _logged_in(agent: str) -> bool:
+    home = Path.home()
+    return any((home / marker).exists() for marker in LOGIN_MARKERS.get(agent, ("",)))
 
 
 def build_titler_command(

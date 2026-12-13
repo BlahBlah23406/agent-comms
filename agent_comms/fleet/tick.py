@@ -17,11 +17,13 @@ user can deliberately continue if they want.
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -31,17 +33,31 @@ STOP_AT_PERCENT = 95
 STOP_AT_LIMIT = True
 TAIL_BYTES = 200_000
 LIMITS_MAX_AGE = 1800
+WARNING_MAX_AGE = 600
 AGY_REFRESH_SECONDS = 120
-SYNC_SAVE_TIMEOUT = 20
+SYNC_SAVE_TIMEOUT = 8
 
-# Warnings that come before (or right at) the cut-off. Only a message that starts with one counts,
-# so a chat or tool output that merely talks about limits doesn't trigger a save.
-WARNINGS = re.compile(
-    r'"(?:content|message|text|userMessage)":\s*"[\[\s■⚠]*(?:(?:error|warning|heads up)[:,]?\s*)?(?:you(?:[\'’]ve| have)\s+)?'
-    r'(grace allowance remains|usage limit (?:was )?reached|(?:hit|reached) your [^"]{0,20}limit'
-    r'|approaching (?:your )?(?:usage|rate) limit|less than \d+% of your|RESOURCE_EXHAUSTED|quota (?:exceeded|exhausted))',
+# Genuine provider warning phrases (matched ONLY against extracted text from
+# provider system/API-error/usage-limit entries — never tool_result or user/assistant prose).
+WARNING_TEXT = re.compile(
+    r"^\s*[\[\s■⚠•·]*(?:(?:error|warning|heads up)[:,]?\s*)?(?:you(?:['’]ve| have)\s+)?"
+    r"(grace allowance remains|usage limit (?:was )?reached|(?:hit|reached) your [^\n]{0,30}limit"
+    r"|approaching (?:your )?(?:usage|rate) limit|less than \d+% of your|RESOURCE_EXHAUSTED"
+    r"|quota (?:exceeded|exhausted)|rate limit (?:reached|exceeded))",
     re.I,
 )
+# Explicit provider limit-reset / release entries that clear earlier warnings.
+RESET_TEXT = re.compile(
+    r"(?:usage|rate) limit (?:has )?reset|earlier usage-limit notes no longer apply",
+    re.I,
+)
+# Claude Code's exact bracketed meta wrap-up note injected when a grace allowance starts.
+CLAUDE_GRACE_NOTE = re.compile(
+    r"^\s*\[Usage limit reached;\s+a short grace allowance remains\b",
+    re.I,
+)
+# Backwards-compatible alias.
+WARNINGS = WARNING_TEXT
 USED_PERCENT = re.compile(r'"used_percent(?:age)?":\s*([\d.]+)')
 
 
@@ -49,9 +65,10 @@ def _to_float(val):
     if isinstance(val, bool) or val is None:
         return None
     try:
-        return float(val)
+        num = float(val)
     except (TypeError, ValueError):
         return None
+    return num if math.isfinite(num) else None
 
 
 def _to_bool(val, default):
@@ -122,53 +139,215 @@ def _extract_best_window(rate_limits_dict, now=None):
     return best_pct, best_win
 
 
-def _inspect_transcript(transcript, now=None):
-    """Inspect transcript tail and return (used_percent, window_id, warning_text)."""
-    if not transcript:
-        return None, None, None
+def _extract_entry_text(val):
+    """Extract plain text from a string or list of text content blocks (never tool_result)."""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        parts = []
+        for item in val:
+            if isinstance(item, dict) and item.get("type", "text") in ("text", "input_text", "output_text"):
+                txt = item.get("text")
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+        return "\n".join(parts)
+    return ""
+
+
+def _classify_transcript_entry(obj):
+    """Classify a parsed transcript JSON entry as a genuine provider warning or reset.
+
+    Returns:
+      - ("reset", None, None, None) if the entry explicitly resets/releases earlier limit notes
+      - ("warning", warning_text, source_kind, resets_at) for genuine provider system/API-error limit entries
+      - None for user/assistant prose, tool_result, attachments, and all non-limit entries.
+    """
+    if not isinstance(obj, dict):
+        return None
+    etype = obj.get("type")
+    subtype = obj.get("subtype")
+
+    # 1. Explicit limit reset / release entries (Claude Code).
+    if obj.get("usageLimitNote") == "release":
+        return ("reset", None, None, None)
+    if etype == "system" and subtype in (None, "informational", "notice"):
+        sys_text = _extract_entry_text(obj.get("content") or obj.get("message"))
+        if sys_text and RESET_TEXT.search(sys_text):
+            return ("reset", None, None, None)
+    if etype == "queue-operation":
+        q_text = _extract_entry_text(obj.get("content") or obj.get("message"))
+        if q_text and RESET_TEXT.search(q_text):
+            return ("reset", None, None, None)
+
+    # 2. Claude Code API error message (isApiErrorMessage=True).
+    if obj.get("isApiErrorMessage") is True:
+        err_code = str(obj.get("error") or "").lower()
+        api_err = str(obj.get("apiError") or "").lower()
+        api_status = obj.get("apiErrorStatus")
+        ql = obj.get("quotaLimits") if isinstance(obj.get("quotaLimits"), dict) else {}
+        api_params = obj.get("apiErrorParams") if isinstance(obj.get("apiErrorParams"), dict) else {}
+        rl_info = api_params.get("rate_limit_info") if isinstance(api_params.get("rate_limit_info"), dict) else {}
+        resets_at = ql.get("resetsAt") or ql.get("resets_at") or rl_info.get("resetsAt") or rl_info.get("resets_at")
+        msg_obj = obj.get("message")
+        msg_text = _extract_entry_text(msg_obj.get("content") if isinstance(msg_obj, dict) else msg_obj)
+        is_rate_limit_err = (
+            err_code == "rate_limit"
+            or api_err in ("usage_limit_reached", "rate_limit_error", "rate_limit")
+            or api_status == 429
+            or str(ql.get("status") or "").lower() == "rejected"
+        )
+        if is_rate_limit_err:
+            m = WARNING_TEXT.search(msg_text) if msg_text else None
+            why = m.group(1) if m else (msg_text[:120].strip() if msg_text else "rate_limit")
+            return ("warning", why, "api_error", resets_at)
+        if msg_text:
+            m = WARNING_TEXT.search(msg_text)
+            if m:
+                return ("warning", m.group(1), "api_error", resets_at)
+        return None
+
+    # 3. Claude Code system informational/warning/notice entries.
+    if etype == "system":
+        if subtype in ("stop_hook_summary", "away_summary", "local_command", "compact_boundary", "turn_duration"):
+            return None
+        sys_text = _extract_entry_text(obj.get("content") or obj.get("message"))
+        if sys_text:
+            m = WARNING_TEXT.search(sys_text)
+            if m:
+                return ("warning", m.group(1), "system", None)
+        return None
+
+    # 4. Claude Code injected meta wrap-up note (usageLimitNote="wrap_up" / bracketed grace note).
+    if etype == "user":
+        uln = obj.get("usageLimitNote")
+        msg_obj = obj.get("message")
+        raw_content = msg_obj.get("content") if isinstance(msg_obj, dict) else obj.get("content")
+        # Never trust tool_result lists or ordinary user prose.
+        if isinstance(raw_content, str):
+            if uln and uln != "release":
+                m = WARNING_TEXT.search(raw_content)
+                if m:
+                    return ("warning", m.group(1), "usage_limit_note", None)
+            elif CLAUDE_GRACE_NOTE.search(raw_content):
+                m = WARNING_TEXT.search(raw_content)
+                if m:
+                    return ("warning", m.group(1), "usage_limit_note", None)
+        return None
+
+    # 5. Codex rollout error/warning/rate_limit event_msg entries.
+    if etype == "event_msg":
+        inner = obj.get("payload")
+        if isinstance(inner, dict) and inner.get("type") in (
+            "error", "warning", "stream_error", "rate_limit", "turn_aborted", "system"
+        ):
+            for field in ("message", "reason", "error", "content", "text"):
+                txt = _extract_entry_text(inner.get(field))
+                if txt:
+                    m = WARNING_TEXT.search(txt)
+                    if m:
+                        return ("warning", m.group(1), f"codex_{inner.get('type')}", None)
+        return None
+
+    # 6. Antigravity (agy) ERROR / SYSTEM_MESSAGE or explicit top-level error/warning entries.
+    if etype in ("ERROR", "error", "warning", "SYSTEM_MESSAGE"):
+        candidates = [
+            obj.get("userMessage"),
+            obj.get("message"),
+            obj.get("content"),
+        ]
+        err_obj = obj.get("errorMessage")
+        if isinstance(err_obj, dict):
+            candidates.extend([err_obj.get("userMessage"), err_obj.get("message")])
+        elif isinstance(err_obj, str):
+            candidates.append(err_obj)
+        for cand in candidates:
+            txt = _extract_entry_text(cand)
+            if txt:
+                m = WARNING_TEXT.search(txt)
+                if m:
+                    return ("warning", m.group(1), str(etype).lower(), None)
+        return None
+
+    return None
+
+
+def _inspect_transcript_details(transcript, now=None):
+    """Inspect transcript tail and return (used_percent, window_id, warning_text, warning_source, warning_resets_at)."""
+    if not transcript or not isinstance(transcript, str):
+        return None, None, None, None, None
     try:
         with open(transcript, "rb") as f:
             f.seek(0, os.SEEK_END)
-            f.seek(max(0, f.tell() - TAIL_BYTES))
-            tail = f.read().decode("utf-8", "ignore")
-    except OSError:
-        return None, None, None
+            size = f.tell()
+            start = max(0, size - TAIL_BYTES)
+            f.seek(start)
+            tail = f.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return None, None, None, None, None
+    if start > 0 and "\n" in tail:
+        tail = tail.split("\n", 1)[1]
     lines = tail.splitlines()[-60:]
 
     used_pct = None
     window_id = None
-    # Codex: the newest rate-limit report says how much of the 5-hour and weekly limits is used.
+    # Codex: the newest genuine token_count rate-limit report says how much of the 5-hour and weekly limits is used.
     for line in reversed(lines):
-        if '"rate_limits"' in line:
-            parsed = False
-            try:
-                obj = json.loads(line)
-                if isinstance(obj, dict):
-                    rl = None
-                    inner = obj.get("payload")
-                    if isinstance(inner, dict) and isinstance(inner.get("rate_limits"), dict):
-                        rl = inner["rate_limits"]
-                    elif isinstance(obj.get("rate_limits"), dict):
-                        rl = obj["rate_limits"]
-                    if rl is not None:
-                        used_pct, window_id = _extract_best_window(rl, now=now)
-                        parsed = True
-            except ValueError:
-                parsed = False
-            if not parsed:
-                used = [float(v) for v in USED_PERCENT.findall(line)]
-                if used:
-                    used_pct = max(used)
-                    window_id = "transcript"
+        if '"rate_limits"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        rl = None
+        etype = obj.get("type")
+        inner = obj.get("payload")
+        if etype == "event_msg" and isinstance(inner, dict) and inner.get("type") == "token_count" and isinstance(inner.get("rate_limits"), dict):
+            rl = inner["rate_limits"]
+        elif etype == "token_count" and isinstance(obj.get("rate_limits"), dict):
+            rl = obj["rate_limits"]
+        if rl is not None:
+            used_pct, window_id = _extract_best_window(rl, now=now)
             break
 
+    # Scan recent entries chronologically so a later reset/release clears any earlier warning,
+    # and ignore stale warnings older than WARNING_MAX_AGE or with expired resets_at.
     warning = None
+    warning_source = None
+    warning_resets_at = None
     for line in lines[-25:]:
-        match = WARNINGS.search(line)
-        if match:
-            warning = match.group(1)
-            break
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        classified = _classify_transcript_entry(obj)
+        if not classified:
+            continue
+        kind, text, source, resets_at = classified
+        if kind == "reset":
+            warning = None
+            warning_source = None
+            warning_resets_at = None
+            continue
+        if _is_expired(resets_at, now):
+            continue
+        if now is not None:
+            entry_ts = _parse_reset_epoch(obj.get("timestamp") or obj.get("created_at"))
+            if entry_ts is not None and now - entry_ts > WARNING_MAX_AGE:
+                continue
+        warning = text
+        warning_source = source
+        warning_resets_at = resets_at
 
+    return used_pct, window_id, warning, warning_source, warning_resets_at
+
+
+def _inspect_transcript(transcript, now=None):
+    """Inspect transcript tail and return (used_percent, window_id, warning_text)."""
+    used_pct, window_id, warning, _, _ = _inspect_transcript_details(transcript, now=now)
     return used_pct, window_id, warning
 
 
@@ -185,7 +364,7 @@ def near_limit(transcript, percent=NEAR_LIMIT_PERCENT):
 def _read_limits_entry(folder, agent):
     """Read provider entry from ~/.agent-comms/limits.json, or None."""
     try:
-        data = json.loads((folder / "limits.json").read_text(encoding="utf-8"))
+        data = json.loads((folder / "limits.json").read_text(encoding="utf-8", errors="replace"))
         if isinstance(data, dict) and isinstance(data.get(agent), dict):
             return data[agent]
     except (OSError, ValueError):
@@ -232,6 +411,9 @@ def _maybe_refresh_agy(folder, entry, now):
     """Spawn a detached background refresh of `agy usage --json` when cached quota is missing/stale."""
     if os.environ.get("AGENT_COMMS_NO_AGY_REFRESH") == "1":
         return
+    # agy run under a HOME it was never logged into (a test's temp home) pops up a sign-in window.
+    if not (Path.home() / ".gemini" / "antigravity-cli").exists():
+        return
     if isinstance(entry, dict):
         updated_at = _to_float(entry.get("updated_at"))
         if updated_at is None and (_to_float(entry.get("used_percent")) is not None or _to_float(entry.get("used_percentage")) is not None):
@@ -243,8 +425,8 @@ def _maybe_refresh_agy(folder, entry, now):
         return
     stamp = folder / ".agy_refresh_ts"
     try:
-        last_attempt = float(stamp.read_text(encoding="utf-8").strip())
-        if now - last_attempt < AGY_REFRESH_SECONDS:
+        last_attempt = _to_float(stamp.read_text(encoding="utf-8", errors="replace").strip())
+        if last_attempt is not None and now - last_attempt < AGY_REFRESH_SECONDS:
             return
     except (OSError, ValueError):
         pass
@@ -266,10 +448,10 @@ def _maybe_refresh_agy(folder, entry, now):
 def detect_limit(agent, payload, folder, save_at, stop_at, now):
     """Evaluate all available usage-limit signals for `agent`.
 
-    Returns a dict with keys: used_percent, why, window_id, should_save, should_stop.
+    Returns a dict with keys: used_percent, why, window_id, signal, warning_source, should_save, should_stop.
     """
     transcript = payload.get("transcript_path") or payload.get("transcriptPath")
-    t_pct, t_win, warning = _inspect_transcript(transcript, now=now)
+    t_pct, t_win, warning, warning_source, warning_resets_at = _inspect_transcript_details(transcript, now=now)
 
     entry = _read_limits_entry(folder, agent)
     l_pct, l_win = _extract_limits_reading(agent, entry, payload, now)
@@ -280,24 +462,47 @@ def detect_limit(agent, payload, folder, save_at, stop_at, now):
     # Choose the highest numeric reading across limits.json and transcript.
     used_pct = None
     window_id = None
+    num_signal = None
     if l_pct is not None and (t_pct is None or l_pct >= t_pct):
-        used_pct, window_id = l_pct, l_win
+        used_pct, window_id, num_signal = l_pct, l_win, "limits_json"
     elif t_pct is not None:
-        used_pct, window_id = t_pct, t_win
+        used_pct, window_id, num_signal = t_pct, t_win, "transcript_rate_limits"
 
+    numeric_stop = used_pct is not None and used_pct >= stop_at
+    numeric_save = used_pct is not None and used_pct >= save_at
+
+    signal = None
     why = None
-    if used_pct is not None and used_pct >= save_at:
+    active_warning_source = None
+    if numeric_stop:
+        signal = num_signal
         why = f"{used_pct:.0f}% of the usage limit used"
-    elif warning:
+        norm_win = f"{agent}:{window_id or 'default'}"
+    elif warning is not None:
+        # Stop triggered by a genuine provider transcript warning — do NOT attribute it to an
+        # unrelated sub-threshold limits.json window (e.g. seven_day at 67%).
+        signal = "transcript_warning"
+        active_warning_source = warning_source
         why = warning
+        if warning_resets_at not in (None, ""):
+            norm_win = f"{agent}:warning:{warning_resets_at}"
+        else:
+            norm_win = f"{agent}:warning"
+    elif numeric_save:
+        signal = num_signal
+        why = f"{used_pct:.0f}% of the usage limit used"
+        norm_win = f"{agent}:{window_id or 'default'}"
+    else:
+        norm_win = f"{agent}:{window_id or 'default'}"
 
     should_save = why is not None
-    should_stop = (used_pct is not None and used_pct >= stop_at) or (warning is not None)
-    norm_win = f"{agent}:{window_id or ('warning' if warning else 'default')}"
+    should_stop = numeric_stop or (warning is not None)
     return {
         "used_percent": used_pct,
         "why": why,
         "window_id": norm_win,
+        "signal": signal,
+        "warning_source": active_warning_source,
         "should_save": should_save,
         "should_stop": should_stop,
     }
@@ -305,7 +510,7 @@ def detect_limit(agent, payload, folder, save_at, stop_at, now):
 
 def _load_config(folder):
     try:
-        cfg = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads((folder / "config.json").read_text(encoding="utf-8", errors="replace"))
         if not isinstance(cfg, dict):
             cfg = {}
     except (OSError, ValueError):
@@ -324,11 +529,11 @@ def _capsule_id_for(agent, payload):
     """Compute the same deterministic capsule ID as agent_comms.fleet.autosave.capsule_id_for."""
     cwd_raw = payload.get("cwd")
     try:
-        cwd = Path(cwd_raw).resolve() if cwd_raw else Path.cwd().resolve()
-    except OSError:
-        cwd = Path(cwd_raw) if cwd_raw else Path(".")
+        cwd = Path(cwd_raw).resolve() if (isinstance(cwd_raw, str) and cwd_raw) else Path.cwd().resolve()
+    except (OSError, ValueError):
+        cwd = Path(cwd_raw) if (isinstance(cwd_raw, str) and cwd_raw) else Path(".")
     session_id = str(payload.get("session_id") or payload.get("conversationId") or cwd)
-    digest = hashlib.sha1(f"{agent}:{session_id}".encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha1(f"{agent}:{session_id}".encode("utf-8", errors="replace")).hexdigest()[:12]
     return f"chat-{digest}"
 
 
@@ -361,44 +566,95 @@ def _stop_response(agent, reason):
     return {"continue": False, "stopReason": reason}
 
 
+def _safe_write_json(path, data):
+    """Atomically write JSON to `path`, returning True on success and False on any OS/IO failure."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=True)
+            os.replace(tmp_name, path)
+            return True
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            return False
+    except OSError:
+        return False
+
+
+def _last_ts(state, key):
+    val = _to_float(state.get(key))
+    return val if val is not None else 0.0
+
+
+def _read_stdin_text():
+    try:
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            return buf.read().decode("utf-8", errors="replace")
+        return sys.stdin.read()
+    except Exception:
+        return ""
+
+
+def _emit_json(obj):
+    try:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+
 def _start_save(agent, raw, folder):
-    payload_file = folder / f"tick-{os.getpid()}.json"
-    payload_file.write_text(raw, encoding="utf-8")
-    subprocess.Popen(
-        [sys.executable, "-m", "agent_comms.cli", "autosave", "--agent", agent, "--force", "--payload", str(payload_file)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-    )
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        payload_file = folder / f"tick-{os.getpid()}.json"
+        payload_file.write_text(raw, encoding="utf-8")
+        subprocess.Popen(
+            [sys.executable, "-m", "agent_comms.cli", "autosave", "--agent", agent, "--force", "--payload", str(payload_file)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+    except OSError:
+        pass
 
 
 def _run_save_sync(agent, raw, folder):
     """Run autosave synchronously so the capsule is on disk before stopping the agent."""
-    payload_file = folder / f"tick-{os.getpid()}.json"
-    payload_file.write_text(raw, encoding="utf-8")
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "agent_comms.cli", "autosave", "--agent", agent, "--force", "--payload", str(payload_file)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        payload_file = folder / f"tick-{os.getpid()}.json"
+        payload_file.write_text(raw, encoding="utf-8")
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "agent_comms.cli", "autosave", "--agent", agent, "--force", "--payload", str(payload_file)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return
     try:
         proc.wait(timeout=SYNC_SAVE_TIMEOUT)
     except (subprocess.TimeoutExpired, OSError):
         pass
 
 
-def main():
+def _main():
     agent = sys.argv[1] if len(sys.argv) > 1 else "claude"
-    raw = sys.stdin.read()
+    raw = _read_stdin_text()
     try:
         payload = json.loads(raw or "{}")
         if not isinstance(payload, dict):
             payload = {}
     except ValueError:
-        print("{}")
+        _emit_json({})
         return
 
     session = str(payload.get("session_id") or payload.get("conversationId") or payload.get("cwd") or "")
@@ -406,13 +662,13 @@ def main():
     state_file = folder / "saves.json"
     stops_file = folder / "limit_stops.json"
     try:
-        state = json.loads(state_file.read_text(encoding="utf-8"))
+        state = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
         if not isinstance(state, dict):
             state = {}
     except (OSError, ValueError):
         state = {}
     try:
-        stops = json.loads(stops_file.read_text(encoding="utf-8"))
+        stops = json.loads(stops_file.read_text(encoding="utf-8", errors="replace"))
         if not isinstance(stops, dict):
             stops = {}
     except (OSError, ValueError):
@@ -432,40 +688,58 @@ def main():
     )
 
     if will_stop:
-        why = status["why"] or f"{status['used_percent']:.0f}% of the usage limit used"
+        used_pct = status.get("used_percent")
+        why = status["why"] or (f"{used_pct:.0f}% of the usage limit used" if used_pct is not None else "usage limit reached")
         state[limit_key] = now
         state[session] = now
-        stops[stop_key] = now
+        stop_record = {
+            "ts": now,
+            "signal": status.get("signal") or "unknown",
+            "why": why,
+        }
+        if used_pct is not None:
+            stop_record["used_percent"] = used_pct
+        if status.get("warning_source"):
+            stop_record["warning_source"] = status["warning_source"]
+        stops[stop_key] = stop_record
         payload["near_limit"] = why
         raw = json.dumps(payload)
-        folder.mkdir(parents=True, exist_ok=True)
-        state_file.write_text(json.dumps(dict(list(state.items())[-400:])), encoding="utf-8")
-        stops_file.write_text(json.dumps(dict(list(stops.items())[-400:])), encoding="utf-8")
+        _safe_write_json(state_file, dict(list(state.items())[-400:]))
+        if not _safe_write_json(stops_file, dict(list(stops.items())[-400:])):
+            # Could not persist stop latch (e.g. unwritable ~/.agent-comms) -> fail open so we never loop-stop.
+            _emit_json({})
+            return
         _run_save_sync(agent, raw, folder)
         capsule_id = _capsule_id_for(agent, payload)
         reason = _format_stop_reason(why, capsule_id)
-        print(json.dumps(_stop_response(agent, reason)))
+        _emit_json(_stop_response(agent, reason))
         return
 
-    if status["should_save"] and now - state.get(limit_key, 0) >= EVERY_SECONDS:
+    if status["should_save"] and now - _last_ts(state, limit_key) >= EVERY_SECONDS:
         # Save now, once per warning window, even if a regular save just ran.
         state[limit_key] = now
         state[session] = now
         payload["near_limit"] = status["why"]
         raw = json.dumps(payload)
-        folder.mkdir(parents=True, exist_ok=True)
-        state_file.write_text(json.dumps(dict(list(state.items())[-400:])), encoding="utf-8")
+        _safe_write_json(state_file, dict(list(state.items())[-400:]))
         _run_save_sync(agent, raw, folder)
-        print("{}")
+        _emit_json({})
         return
 
-    if not status["should_save"] and now - state.get(session, 0) >= EVERY_SECONDS:
+    has_session_context = bool(session or payload.get("transcript_path") or payload.get("transcriptPath"))
+    if has_session_context and not status["should_save"] and now - _last_ts(state, session) >= EVERY_SECONDS:
         state[session] = now
-        folder.mkdir(parents=True, exist_ok=True)
-        state_file.write_text(json.dumps(dict(list(state.items())[-400:])), encoding="utf-8")
-        _start_save(agent, raw, folder)
+        if _safe_write_json(state_file, dict(list(state.items())[-400:])):
+            _start_save(agent, raw, folder)
 
-    print("{}")
+    _emit_json({})
+
+
+def main():
+    try:
+        _main()
+    except Exception:
+        _emit_json({})
 
 
 if __name__ == "__main__":

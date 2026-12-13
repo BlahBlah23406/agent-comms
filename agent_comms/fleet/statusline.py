@@ -19,6 +19,7 @@ Stdlib-only helper for recording live usage-limit percentages to
 
 import base64
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -28,15 +29,17 @@ import time
 from pathlib import Path
 
 LIMITS_FILE_NAME = "limits.json"
+CHAIN_TIMEOUT = 5
 
 
 def _to_float(val):
     if isinstance(val, bool) or val is None:
         return None
     try:
-        return float(val)
+        num = float(val)
     except (TypeError, ValueError):
         return None
+    return num if math.isfinite(num) else None
 
 
 def parse_claude_rate_limits(payload):
@@ -167,12 +170,12 @@ def record_provider_limit(provider, entry, folder=None):
     """Atomically merge `entry` under `provider` in ~/.agent-comms/limits.json."""
     if not entry:
         return
-    base = Path(folder) if folder else (Path.home() / ".agent-comms")
     try:
+        base = Path(folder) if folder else (Path.home() / ".agent-comms")
         base.mkdir(parents=True, exist_ok=True)
         limits_path = base / LIMITS_FILE_NAME
         try:
-            current = json.loads(limits_path.read_text(encoding="utf-8"))
+            current = json.loads(limits_path.read_text(encoding="utf-8", errors="replace"))
             if not isinstance(current, dict):
                 current = {}
         except (OSError, ValueError):
@@ -181,35 +184,36 @@ def record_provider_limit(provider, entry, folder=None):
         fd, tmp_name = tempfile.mkstemp(prefix=".limits-", suffix=".json", dir=str(base))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(current, f, indent=2)
+                json.dump(current, f, indent=2, ensure_ascii=True)
             os.replace(tmp_name, limits_path)
         except Exception:
             try:
                 os.unlink(tmp_name)
             except OSError:
                 pass
-    except OSError:
+    except Exception:
         pass
 
 
 def refresh_agy_limits(folder=None, agy_bin=None, timeout=10):
     """Query `agy usage --json` and store parsed quota percentages in limits.json."""
-    exe = agy_bin or shutil.which("agy")
-    if not exe:
-        return None
     try:
+        exe = agy_bin or shutil.which("agy")
+        if not exe:
+            return None
         res = subprocess.run(
             [exe, "usage", "--json"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
         if res.returncode != 0 or not res.stdout.strip():
             return None
         payload = json.loads(res.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except Exception:
         return None
     entry = parse_agy_usage(payload)
     if entry:
@@ -226,7 +230,22 @@ def decode_chain(encoded):
         return ""
 
 
-def run_chained_command(command, raw_bytes):
+def _write_stream_bytes(stream, data):
+    if not data:
+        return
+    try:
+        buf = getattr(stream, "buffer", None)
+        if buf is not None:
+            buf.write(data)
+            buf.flush()
+        else:
+            stream.write(data.decode("utf-8", errors="replace"))
+            stream.flush()
+    except Exception:
+        pass
+
+
+def run_chained_command(command, raw_bytes, timeout=CHAIN_TIMEOUT):
     """Run the user's original statusLine command with identical stdin and pass stdout through."""
     if not command:
         return 0
@@ -236,20 +255,27 @@ def run_chained_command(command, raw_bytes):
             shell=True,
             input=raw_bytes,
             capture_output=True,
+            timeout=timeout,
             check=False,
         )
-        if res.stdout:
-            sys.stdout.buffer.write(res.stdout)
-            sys.stdout.buffer.flush()
-        if res.stderr:
-            sys.stderr.buffer.write(res.stderr)
-            sys.stderr.buffer.flush()
-        return res.returncode
-    except OSError:
+        _write_stream_bytes(sys.stdout, res.stdout)
+        _write_stream_bytes(sys.stderr, res.stderr)
+        return 0
+    except Exception:
         return 0
 
 
-def main(argv=None):
+def _read_stdin_bytes():
+    try:
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            return buf.read()
+        return sys.stdin.read().encode("utf-8", errors="replace")
+    except Exception:
+        return b""
+
+
+def _main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
 
     if "--refresh-agy" in args:
@@ -273,10 +299,12 @@ def main(argv=None):
         else:
             i += 1
 
-    raw_bytes = sys.stdin.buffer.read()
+    raw_bytes = _read_stdin_bytes()
     try:
-        payload = json.loads(raw_bytes.decode("utf-8", "ignore") or "{}")
-    except ValueError:
+        payload = json.loads(raw_bytes.decode("utf-8", "replace") or "{}")
+        if not isinstance(payload, dict):
+            payload = {}
+    except Exception:
         payload = {}
 
     if provider == "claude":
@@ -287,6 +315,13 @@ def main(argv=None):
     if chain_cmd:
         return run_chained_command(chain_cmd, raw_bytes)
     return 0
+
+
+def main(argv=None):
+    try:
+        return _main(argv)
+    except Exception:
+        return 0
 
 
 if __name__ == "__main__":
