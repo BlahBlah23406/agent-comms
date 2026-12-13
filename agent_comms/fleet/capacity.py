@@ -52,12 +52,42 @@ def cpu_percent() -> Optional[float]:
     except (ValueError, OSError, subprocess.SubprocessError):
         return None
     try:
+        return _windows_process_cpu()
+    except Exception:
+        pass
+    try:
         return float(_powershell(
             "((Get-Counter '\\Processor(_Total)\\% Processor Time' -SampleInterval 1 -MaxSamples 3)"
             ".CounterSamples.CookedValue | Measure-Object -Average).Average"
         ))
     except (ValueError, OSError, subprocess.SubprocessError):
         return None
+
+
+def _windows_process_cpu(seconds: float = 2.0) -> float:
+    """CPU used by processes, as Task Manager's process list adds it up.
+
+    With Hyper-V/VBS on (Providence), Windows' _Total counter and GetSystemTimes report 0% idle
+    and 100% busy even when processes use ~60%, so a machine looked full all day. Raises when
+    psutil is missing so the caller falls back to the counter."""
+    import psutil
+
+    procs = list(psutil.process_iter())
+    for proc in procs:
+        try:
+            proc.cpu_percent(None)
+        except (psutil.Error, OSError):
+            pass
+    time.sleep(seconds)
+    total = 0.0
+    for proc in procs:
+        if proc.pid == 0:  # System Idle Process
+            continue
+        try:
+            total += proc.cpu_percent(None)
+        except (psutil.Error, OSError):
+            pass
+    return min(100.0, total / (psutil.cpu_count() or 1))
 
 
 def free_memory_mb() -> Optional[float]:
