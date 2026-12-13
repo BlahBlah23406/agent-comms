@@ -43,8 +43,10 @@ def _git(folder: Path, *args: str, check: bool = False) -> subprocess.CompletedP
     )
 
 
-def _hydrate_windows_env(env: Dict[str, str]) -> None:
+def _hydrate_windows_env(env: Dict[str, str], names: tuple = ()) -> None:
     """SSH sessions on Windows don't get the user's HKCU environment (tokens, API keys)."""
+    if sys.platform != "win32":
+        return
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
@@ -55,7 +57,8 @@ def _hydrate_windows_env(env: Dict[str, str]) -> None:
                 except OSError:
                     break
                 index += 1
-                if (name == "CLAUDE_CODE_OAUTH_TOKEN" or name.startswith(("ANTHROPIC_", "OPENAI_", "GEMINI_", "GOOGLE_", "AGY_"))) \
+                if (name == "CLAUDE_CODE_OAUTH_TOKEN" or name in names
+                        or name.startswith(("ANTHROPIC_", "OPENAI_", "GEMINI_", "GOOGLE_", "AGY_"))) \
                         and name not in env and isinstance(value, str):
                     env[name] = value
     except Exception:
@@ -87,12 +90,28 @@ def _kill_proc(proc: subprocess.Popen) -> None:
         pass
 
 
+def env_value(name: str) -> str:
+    """A variable from this machine's environment, including the Windows user environment an SSH session lacks."""
+    env = dict(os.environ)
+    _hydrate_windows_env(env, (name,))
+    return env.get(name) or ""
+
+
 def _run(cmd: list, cwd: Path, timeout: int, extra_env: Optional[Dict[str, str]] = None,
-         job_id: Optional[str] = None) -> tuple[str, int]:
+         job_id: Optional[str] = None, env_from: Optional[Dict[str, str]] = None) -> tuple[str, int]:
     cmd = [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
     env = {**os.environ, "AGENT_COMMS_HELPER": "1", **(extra_env or {})}
     if sys.platform == "win32":
-        _hydrate_windows_env(env)
+        _hydrate_windows_env(env, tuple((env_from or {}).values()))
+    # Secrets are named by the sender and read here, so they never travel over SSH or sit in a job file.
+    for target, source in (env_from or {}).items():
+        if not env.get(source):
+            return f"{source} is not set on this machine, so this job can't run here.\n", 1
+        env[target] = env[source]
+    if env.get("ANTHROPIC_BASE_URL"):
+        # A job pointed at another API (Ollama Cloud) must never carry the user's Claude login.
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    if sys.platform == "win32":
         # SSH sessions can't read Credential Manager, so agy keeps its login in a file instead
         # (~/.gemini/antigravity-cli/antigravity-oauth-token), shared with the desktop when the
         # same variable is set for the user.
@@ -292,9 +311,9 @@ def _run_here(spec: Dict[str, Any]) -> int:
 
     try:
         before = _git(folder, "status", "--porcelain").stdout if tree else ""
-        extra_env = {"AGENT_COMMS_THROWAWAY": "1"} if tree else None
-        output, code = _run(cmd, workdir, int(spec.get("timeout") or 1800), extra_env=extra_env,
-                              job_id=spec.get("job_id"))
+        extra_env = {**(spec.get("env") or {}), **({"AGENT_COMMS_THROWAWAY": "1"} if tree else {})}
+        output, code = _run(cmd, workdir, int(spec.get("timeout") or 1800), extra_env=extra_env or None,
+                              job_id=spec.get("job_id"), env_from=spec.get("env_from"))
         if tree:
             print("(note: this helper worked in a throwaway copy without installed dependencies, build outputs or .env files; only source changes come back)")
         print(output)

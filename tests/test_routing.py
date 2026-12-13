@@ -67,7 +67,7 @@ class TestRouting(unittest.TestCase):
             self.assertEqual(routing.model_for("agy", "standard"), "gemini-4-carbon-medium")
             self.assertEqual(routing.model_for("agy", "heavy"), "gemini-4-neon-high")
             self.assertIsNone(routing.model_for("gemini", "standard"))
-            self.assertIsNone(routing.model_for("ollama", "heavy"))
+            self.assertEqual(routing.model_for("ollama", "heavy"), "kimi-k2.7-code")
 
         override = {"claude": {"heavy": "fable", "light": ""}, "gemini": {"light": "gemini-flash"}}
         with patch.object(routing.config_manager, "get", side_effect=lambda k, default=None: override if k == "fleet_models" else default):
@@ -81,7 +81,7 @@ class TestRouting(unittest.TestCase):
         self.assertEqual(routing.model_args("codex", "gpt-6.2-sol"), ["-m", "gpt-6.2-sol"])
         self.assertEqual(routing.model_args("agy", "gemini-4-carbon-medium"), ["--model", "gemini-4-carbon-medium"])
         self.assertEqual(routing.model_args("gemini", "gemini-2.5-pro"), ["-m", "gemini-2.5-pro"])
-        self.assertEqual(routing.model_args("ollama", "llama3"), [])
+        self.assertEqual(routing.model_args("ollama", "glm-5.4"), ["--model", "glm-5.4"])
         self.assertEqual(routing.model_args("claude", None), [])
         self.assertEqual(routing.model_args("claude", ""), [])
         self.assertEqual(routing.model_args("unknown", "foo"), [])

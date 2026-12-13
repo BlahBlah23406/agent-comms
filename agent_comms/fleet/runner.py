@@ -45,12 +45,19 @@ COMMANDS = {
         "auto": ["agy", "--mode", "auto", "--print-timeout", "{timeout}s", "-p", "{prompt}"],
         "full": ["agy", "--dangerously-skip-permissions", "--print-timeout", "{timeout}s", "-p", "{prompt}"],
     },
+    # Claude Code against Ollama Cloud (see ollama_env). Its 'auto' mode needs a classifier model Ollama
+    # doesn't serve, so edits are accepted and the coding tools allowed up front. --allowedTools takes
+    # several values, so it must not come right before the prompt.
     "ollama": {
-        "auto": ["ollama", "run", "{model}", "{prompt}"],
-        "full": ["ollama", "run", "{model}", "{prompt}"],
+        "auto": ["claude", "-p", "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash",
+                 "--permission-mode", "acceptEdits", "{prompt}"],
+        "full": ["claude", "-p", "--dangerously-skip-permissions", "{prompt}"],
     },
 }
-DEFAULT_AGENTS = ["claude", "codex", "agy"]
+DEFAULT_AGENTS = ["claude", "codex", "agy", "ollama"]
+OLLAMA_BASE_URL = "https://ollama.com"
+OLLAMA_KEY_ENV = "OLLAMA_CLOUD_KEY"
+OLLAMA_READY_SECONDS = 300
 WINDOW_SECONDS = 5 * 3600
 COOLDOWN_SECONDS = 3600
 FAILED_SECONDS = 600
@@ -69,6 +76,12 @@ MAX_OUTPUT = 20000
 HELPER_LIMIT = re.compile(
     r"^[\s■⚠>*-]*(?:error:?\s*|\[\w+\]\s*)?(?:You[’']ve hit your \w+ limit|You have reached your usage limit"
     r"|Usage limit reached|Rate limit reached|You[’']ve exceeded your current quota|(?:error|status)[^\n]{0,40}RESOURCE_EXHAUSTED)",
+    re.I | re.M,
+)
+# Ollama Cloud's own limits arrive as API errors in Claude Code's output (402: out of credits, 429: rate limited).
+OLLAMA_LIMIT = re.compile(
+    r"^[\s■⚠>*⎿-]*(?:API Error|error|status)\b[^\n]{0,60}?(?:\b40[29]\b|Payment Required|Too Many Requests"
+    r"|usage credits|rate limit)",
     re.I | re.M,
 )
 TIMED_OUT = re.compile(r"^\[agy\] print timeout after", re.M)
@@ -284,6 +297,12 @@ UNREACHABLE_RESET_SECONDS = 2 * 3600
 UNREACHABLE_REASON = "its machine did not answer over SSH (asleep or offline?)"
 
 
+def usage_limited(output: str, slot: str = "") -> bool:
+    """Whether the end of a helper's output is its provider saying the quota ran out."""
+    tail = output[-1500:]
+    return bool(HELPER_LIMIT.search(tail)) or (slot.partition("@")[0] == "ollama" and bool(OLLAMA_LIMIT.search(tail)))
+
+
 def broken_reason(output: str, slot: str = "", failed: bool = True) -> Optional[str]:
     if BROKEN_PATTERNS["sandbox"].search(output) or (failed and BROKEN_PATTERNS["sandbox_prose"].search(output)):
         return (
@@ -291,6 +310,8 @@ def broken_reason(output: str, slot: str = "", failed: bool = True) -> Optional[
             "or fleet_full_agents for this machine, to run it without the sandbox)"
         )
     if BROKEN_PATTERNS["oauth_refresh"].search(output) or BROKEN_PATTERNS["login"].search(output):
+        if slot.partition("@")[0] == "ollama":
+            return f"Ollama Cloud refused its key there (check {ollama_key_env()})"
         if "@" in slot:
             return "it isn't logged in for SSH there (ssh in once and run that CLI to log in)"
         return "it isn't logged in on this machine (run that CLI once in a terminal to log in)"
@@ -323,7 +344,8 @@ def _reset_unreachable_host(host: str):
 def available_slots() -> List[str]:
     """Every agent we can use, written as 'agent' or 'agent@host'."""
     names = config_manager.get("fleet_agents") or DEFAULT_AGENTS
-    slots = [n for n in names if n in COMMANDS and _which(n)]
+    slots = [n for n in names if n in COMMANDS and _which(COMMANDS[n]["auto"][0])
+             and (n != "ollama" or ollama_key_present())]
     for host in config_manager.get("fleet_hosts") or []:
         slots += [f"{a}@{host['name']}" for a in host.get("agents", []) if a in COMMANDS]
     return slots
@@ -372,29 +394,88 @@ def _job_model(job: Dict[str, Any], slot: str) -> Optional[str]:
     return routing.model_for(provider, job["tier"], host, override)
 
 
-def _ollama_ready(slot: str, tier: str, override: Optional[str]) -> bool:
+def ollama_key_env() -> str:
+    """Name of the variable holding the Ollama Cloud key; only the name ever leaves a machine."""
+    name = str(config_manager.get("ollama_key_env") or OLLAMA_KEY_ENV)
+    return name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) else OLLAMA_KEY_ENV
+
+
+def ollama_key_present() -> bool:
+    return bool(remote.env_value(ollama_key_env()))
+
+
+def ollama_env(model: str) -> Dict[str, str]:
+    """Settings that point Claude Code at Ollama Cloud, without the key (see job_env).
+    Every model alias maps to `model` so Claude Code never asks Ollama for a Claude model."""
+    env = {
+        "ANTHROPIC_BASE_URL": str(config_manager.get("ollama_base_url") or OLLAMA_BASE_URL),
+        "ANTHROPIC_API_KEY": "",
+        "ANTHROPIC_MODEL": model,
+        "CLAUDE_CODE_SUBAGENT_MODEL": model,
+    }
+    for alias in ("OPUS", "SONNET", "HAIKU"):
+        env[f"ANTHROPIC_DEFAULT_{alias}_MODEL"] = model
+    return env
+
+
+def _helper_env(slot: str, model: Optional[str] = None) -> Dict[str, str]:
+    env = {**os.environ, HELPER_ENV: "1", **job_env(slot, model)}
+    if env.get("ANTHROPIC_BASE_URL") and slot.partition("@")[0] == "ollama":
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)  # never send the user's Claude login to Ollama Cloud
+    return env
+
+
+def job_env(slot: str, model: Optional[str] = None) -> Dict[str, str]:
+    """Extra environment for a job run on this machine. The Ollama key is read here, at run time."""
+    agent, _, host = slot.partition("@")
+    if agent != "ollama":
+        return {}
+    model = routing.model_for("ollama", routing.DEFAULT_TIER, host, model)
+    key = remote.env_value(ollama_key_env())
+    if not key:
+        raise RuntimeError(f"{ollama_key_env()} is not set on this machine, so the ollama helper can't run here.")
+    return {**ollama_env(model), "ANTHROPIC_AUTH_TOKEN": key}
+
+
+_OLLAMA_READY: Dict[str, tuple] = {}
+
+
+def _ollama_ready(slot: str, tier: str = routing.DEFAULT_TIER, override: Optional[str] = None) -> bool:
+    """An ollama slot needs Claude Code and the Ollama Cloud key on the machine that runs it. A machine
+    without them (or one that doesn't answer) is skipped quietly; answers are kept for a few minutes."""
     host = slot.partition("@")[2]
     model = override or routing.model_for("ollama", tier, host)
     if not isinstance(model, str) or not model:
         return False
-    if host:
-        try:
-            target = _host(host)
-        except ValueError:
-            return False
-        command = "ollama list" if target.get("shell") == "powershell" else f'export PATH="$PATH:{PATH_DIRS}"; ollama list'
-        if not target.get("ssh"):
-            return False
-        argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", target["ssh"], command]
-    else:
-        argv = [_which("ollama") or "ollama", "list"]
+    if not host:
+        return bool(_which("claude")) and ollama_key_present()
+    cached = _OLLAMA_READY.get(host)
+    if cached and time.time() - cached[0] < OLLAMA_READY_SECONDS:
+        return cached[1]
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=5,
-                                env=_ssh_env() if host else None)
+        target = _host(host)
+    except ValueError:
+        return False
+    if not target.get("ssh"):
+        return False
+    name = ollama_key_env()
+    # Prints only a word, never the key.
+    if target.get("shell") == "powershell":
+        command = (f"if ((Get-Command claude -ErrorAction SilentlyContinue) -and ($env:{name} -or "
+                   f"[Environment]::GetEnvironmentVariable('{name}','User'))) {{ 'OLLAMA-READY' }} else {{ 'OLLAMA-MISSING' }}")
+    else:
+        script = (f'export PATH="$PATH:{PATH_DIRS}"; command -v claude >/dev/null 2>&1 && [ -n "${{{name}:-}}" ] '
+                  f'&& echo OLLAMA-READY || echo OLLAMA-MISSING')
+        command = f'exec "${{SHELL:-sh}}" -lc {shlex.quote(script)}'
+    argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "LogLevel=ERROR", target["ssh"], command]
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=8, env=_ssh_env())
     except (OSError, subprocess.SubprocessError):
         return False
-    names = {line.split()[0] for line in result.stdout.splitlines()[1:] if line.strip()}
-    return result.returncode == 0 and (model in names or model + ":latest" in names)
+    ready = result.returncode == 0 and "OLLAMA-READY" in (result.stdout or "")
+    if result.returncode != SSH_FAILED:
+        _OLLAMA_READY[host] = (time.time(), ready)
+    return ready
 
 
 def pick(exclude: Optional[List[str]] = None, avoid: Optional[set] = None,
@@ -501,6 +582,10 @@ def build_command(slot: str, prompt: str, cwd: str, capsule_id: Optional[str] = 
     }
     if job_id:
         spec_dict["job_id"] = job_id
+    if agent == "ollama":
+        # The remote machine reads its own key; only the variable's name is sent.
+        spec_dict["env"] = ollama_env(model)
+        spec_dict["env_from"] = {"ANTHROPIC_AUTH_TOKEN": ollama_key_env()}
     spec = remote.encode(spec_dict)
     if host.get("shell") == "powershell":
         # PowerShell turns a native exit code into 1 unless it is passed on.
@@ -817,6 +902,7 @@ def work(job_id: str):
                     argv = build_command(slot, prompt, job["cwd"], capsule_id, snapshot=bool(snap), model=model, job_id=job["id"])
                 except TypeError:  # a build_command replacement that predates job_id
                     argv = build_command(slot, prompt, job["cwd"], capsule_id, snapshot=bool(snap), model=model)
+                env = _ssh_env() if "@" in slot else _helper_env(slot, model)
                 code = subprocess.run(
                     argv,
                     cwd=job["cwd"],
@@ -826,7 +912,7 @@ def work(job_id: str):
                     input=snap,
                     stdin=None if snap else subprocess.DEVNULL,
                     text=bool(snap) or None,
-                    env=_ssh_env() if "@" in slot else {**os.environ, HELPER_ENV: "1"},
+                    env=env,
                 ).returncode
                 out.seek(0)
                 output = out.read().strip()
@@ -839,7 +925,7 @@ def work(job_id: str):
         host = slot.partition("@")[2]
         if host and output.startswith("BUSY:"):
             code = BUSY_EXIT
-        limited = bool(HELPER_LIMIT.search(output[-1500:]))
+        limited = usage_limited(output, slot)
         failure_output = output[-6000:]
         if len(output) > 6000 and output[-6001] != "\n":
             # Preserve mid-line sandbox signatures without creating a false line start.

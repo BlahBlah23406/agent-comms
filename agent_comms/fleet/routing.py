@@ -33,17 +33,18 @@ DEFAULT_MODELS: Dict[str, Dict[str, str]] = {
     "codex": {"light": "gpt-6-luna", "standard": "gpt-6.2-sol", "heavy": "gpt-6.2-astra"},
     "agy": {"light": "gemini-4-hydrogen-medium", "standard": "gemini-4-carbon-medium", "heavy": "gemini-4-neon-high"},
     "gemini": {"light": "", "standard": "", "heavy": ""},
-    "ollama": {"light": "", "standard": "", "heavy": ""},
+    # Claude Code pointed at Ollama Cloud; these answered on ollama.com (2026-12-13).
+    "ollama": {"light": "glm-5.3-flash", "standard": "glm-5.4", "heavy": "kimi-k2.7-code"},
 }
 
-# Flag each CLI takes to choose a model. Ollama's model is part of its command instead.
-MODEL_FLAG = {"claude": "--model", "codex": "-m", "agy": "--model", "gemini": "-m"}
+# Flag each CLI takes to choose a model. The ollama provider runs Claude Code, so it takes --model too.
+MODEL_FLAG = {"claude": "--model", "codex": "-m", "agy": "--model", "gemini": "-m", "ollama": "--model"}
 
 # A small push toward providers that suit a tier, in weighted minutes. Spreading usage still wins
 # once a provider is clearly ahead. Override with `fleet_fit`.
 DEFAULT_FIT: Dict[str, Dict[str, float]] = {
     "light": {"claude": 3.0},
-    "heavy": {"agy": 3.0, "ollama": 10.0, "gemini": 3.0},
+    "heavy": {"agy": 3.0, "gemini": 3.0},
 }
 
 HEAVY_WORDS = re.compile(

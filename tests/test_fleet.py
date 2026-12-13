@@ -952,7 +952,7 @@ class TestFleet(unittest.TestCase):
                     script = shlex.split(command[-1])[-1]
                     encoded = script.split("remote-run ", 1)[1]
                     self.assertEqual(json.loads(base64.b64decode(encoded).decode("utf-8"))["cmd"][:3], [provider, flag, model])
-            self.assertEqual(runner.build_command("ollama", "test", str(self.temp_dir), model="chosen")[:3], ["ollama", "run", "chosen"])
+            self.assertEqual(runner.build_command("ollama", "test", str(self.temp_dir), model="chosen")[:3], ["claude", "--model", "chosen"])
 
     def test_routing_submit_dicts_and_mcp_rows(self):
         tasks = ["rename a typo", {"task": "implement feature", "tier": "heavy", "model": "custom"}]
@@ -1019,26 +1019,26 @@ class TestFleet(unittest.TestCase):
             path.write_text(json.dumps({"codex": reading(80)}))
             self.assertEqual(runner.pick(avoid={"agy"}), "agy")
 
-    def test_ollama_requires_configured_model_in_host_inventory(self):
+    def test_ollama_needs_claude_and_key_on_the_machine(self):
         settings = {"fleet_hosts": [{"name": "box", "ssh": "box"}]}
+        runner._OLLAMA_READY.clear()
         with patch.object(config_manager, "config_dir", self.temp_dir), patch.object(
             config_manager, "_data", settings
         ), patch.object(runner, "available_slots", return_value=["ollama", "ollama@box", "codex"]), patch.object(
             capacity, "check", return_value={"busy": False}
         ), patch.object(runner, "_ssh_env", return_value={}), patch.object(
-            runner.subprocess, "run"
-        ) as probe:
-            self.assertEqual(runner.pick(), "codex")
-            probe.assert_not_called()
-            settings["fleet_models"] = {"ollama": {"heavy": "example"}}
-            probe.return_value = subprocess.CompletedProcess([], 0, "NAME ID SIZE\nexample:latest hash 1GB\n")
+            runner, "ollama_key_present", return_value=False
+        ), patch.object(runner.subprocess, "run") as probe:
+            probe.return_value = subprocess.CompletedProcess([], 0, "OLLAMA-MISSING\n")
+            self.assertEqual(runner.pick(tier="heavy", exclude=["codex"]), None)
+            runner._OLLAMA_READY.clear()
+            probe.return_value = subprocess.CompletedProcess([], 0, "OLLAMA-READY\n")
             self.assertEqual(runner.pick(tier="heavy", exclude=["codex", "ollama"]), "ollama@box")
             self.assertEqual(probe.call_args.args[0][0], "ssh")
-            self.assertEqual(runner.pick(tier="standard"), "codex")
-            probe.return_value.stdout = "NAME ID SIZE\nexample-extra:latest other 1GB\n"
-            self.assertEqual(runner.pick(tier="heavy"), "codex")
-            probe.side_effect = OSError("daemon unavailable")
-            self.assertEqual(runner.pick(tier="heavy"), "codex")
+            runner._OLLAMA_READY.clear()
+            probe.side_effect = OSError("ssh unavailable")
+            self.assertEqual(runner.pick(tier="heavy", exclude=["codex"]), None)
+        runner._OLLAMA_READY.clear()
 
     def test_routing_weighted_load_and_legacy_minutes(self):
         now = time.time()

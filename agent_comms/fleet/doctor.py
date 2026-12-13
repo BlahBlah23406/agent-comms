@@ -86,6 +86,8 @@ def _agent_version(exe: str) -> tuple[Optional[str], Optional[str]]:
 
 
 def _check_agent_local(name: str, is_windows: bool) -> Dict[str, Any]:
+    if name == "ollama":
+        return _check_ollama_local()
     path = runner._which(name)
     info: Dict[str, Any] = {
         "found": bool(path),
@@ -108,6 +110,21 @@ def _check_agent_local(name: str, is_windows: bool) -> Dict[str, Any]:
     if name == "codex":
         info["hooks_trusted"] = _codex_hooks_trusted()
     return info
+
+
+def _check_ollama_local() -> Dict[str, Any]:
+    """The ollama provider is Claude Code plus an Ollama Cloud key. Only whether the key is set is reported."""
+    path = runner._which("claude")
+    key_present = runner.ollama_key_present()
+    return {
+        "found": bool(path) and key_present,
+        "path": path if isinstance(path, str) else None,
+        "version": None,
+        "version_error": None,
+        "claude_found": bool(path),
+        "key_env": runner.ollama_key_env(),
+        "key_present": key_present,
+    }
 
 
 def _codex_hooks_trusted(home: Optional[Path] = None) -> Optional[bool]:
@@ -295,7 +312,10 @@ def probe_slot(slot: str, cwd: Optional[str] = None, timeout: int = PROBE_TIMEOU
         argv = runner.build_command(slot, PROBE_PROMPT, work_cwd, capsule_id=None, snapshot=False)
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
-    env = runner._ssh_env() if "@" in slot else {**os.environ, runner.HELPER_ENV: "1"}
+    try:
+        env = runner._ssh_env() if "@" in slot else {**os.environ, runner.HELPER_ENV: "1", **runner.job_env(slot)}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
     try:
         res = subprocess.run(
             argv, cwd=work_cwd, capture_output=True, text=True,
@@ -312,7 +332,7 @@ def probe_slot(slot: str, cwd: Optional[str] = None, timeout: int = PROBE_TIMEOU
     broken = runner.broken_reason(combined[-6000:], slot, failed=res.returncode != 0)
     if broken:
         return {"ok": False, "error": broken}
-    if runner.HELPER_LIMIT.search(combined[-1500:]):
+    if runner.usage_limited(combined, slot):
         return {"ok": False, "error": "usage/rate limit reached"}
     if res.returncode == 0 and re.search(r"\bok\b", combined, re.I):
         return {"ok": True, "reply": "OK"}
@@ -436,6 +456,16 @@ def evaluate_machine(
     # 6. Agents
     agents = data.get("agents") or {}
     for agent_name, ainfo in agents.items():
+        if agent_name == "ollama" and "key_present" in ainfo:
+            key_env = ainfo.get("key_env") or "OLLAMA_CLOUD_KEY"
+            detail = (f"claude {'present' if ainfo.get('claude_found') else 'missing'}, "
+                      f"{key_env} {'present' if ainfo.get('key_present') else 'missing'}")
+            if ainfo.get("found"):
+                items.append(_item("OK", "ollama provider", f"ready ({detail})"))
+            else:
+                # Optional: without the key, helper jobs just skip Ollama Cloud on this machine.
+                items.append(_item("NOTE", "ollama provider", f"not used here ({detail})"))
+            continue
         if not ainfo.get("found"):
             items.append(_item(
                 "PROBLEM", f"agent {agent_name}", "CLI not found on PATH",
