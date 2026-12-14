@@ -220,6 +220,10 @@ def _clean_stale_trees(folder: Optional[Path] = None):
         _git(folder, "worktree", "prune")
 
 
+CPU_RECHECKS = 2
+CPU_RECHECK_SECONDS = 10
+
+
 def run(encoded: str) -> int:
     spec = json.loads(base64.b64decode(encoded).decode("utf-8"))
     if sys.platform == "win32":
@@ -235,13 +239,19 @@ def run(encoded: str) -> int:
     jobs_dir = config_manager.config_dir / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
     marker = jobs_dir / f"incoming-{os.getpid()}.pid"
-    # Check and register in one step: jobs that arrive together must see each other.
-    with _Lock(jobs_dir / "admit.lock"):
-        state = capacity.check()
-        if state["busy"]:
-            print(f"BUSY: {state['reason']}")
-            return BUSY_EXIT
-        marker.touch()
+    for attempt in range(CPU_RECHECKS + 1):
+        # Check and register in one step: jobs that arrive together must see each other.
+        with _Lock(jobs_dir / "admit.lock"):
+            state = capacity.check()
+            if not state["busy"]:
+                marker.touch()
+                break
+            if not state["reason"].startswith("CPU") or attempt == CPU_RECHECKS:
+                print(f"BUSY: {state['reason']}")
+                return BUSY_EXIT
+        # CPU load comes in bursts of a few seconds (Providence's inference server); wait one out
+        # here rather than bench the whole machine on the sender's side.
+        time.sleep(CPU_RECHECK_SECONDS)
     try:
         _clean_stale_trees(Path(spec.get("folder") or "~").expanduser())
         return _run_here(spec)

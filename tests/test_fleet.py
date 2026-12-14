@@ -891,6 +891,31 @@ class TestFleet(unittest.TestCase):
             self.assertEqual(seen_during_run, [True])
             self.assertFalse(marker.exists())
 
+    def test_remote_run_waits_out_a_cpu_burst(self):
+        encoded = remote.encode({"cmd": ["claude", "-p", "hi"], "folder": str(self.temp_dir)})
+        burst = {"busy": True, "reason": "CPU at 93% (cap 85%)"}
+        with patch.object(config_manager, "config_dir", self.temp_dir), patch.object(
+            capacity, "check", side_effect=[burst, burst, {"busy": False, "reason": None}]
+        ), patch.object(remote, "_run_here", return_value=0) as run_here, patch.object(
+            remote.time, "sleep"
+        ) as sleep:
+            self.assertEqual(remote.run(encoded), 0)
+            run_here.assert_called_once()
+            self.assertEqual(sleep.call_count, 2)
+
+    def test_remote_run_refuses_steady_cpu_load_and_never_waits_on_memory(self):
+        encoded = remote.encode({"cmd": ["claude", "-p", "hi"], "folder": str(self.temp_dir)})
+        for reason, checks in (("CPU at 93% (cap 85%)", remote.CPU_RECHECKS + 1), ("only 300 MB free memory", 1)):
+            with patch.object(config_manager, "config_dir", self.temp_dir), patch.object(
+                capacity, "check", return_value={"busy": True, "reason": reason}
+            ) as check, patch.object(remote, "_run_here") as run_here, patch.object(
+                remote.time, "sleep"
+            ), patch.object(sys, "stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(remote.run(encoded), remote.BUSY_EXIT)
+                run_here.assert_not_called()
+                self.assertEqual(check.call_count, checks)
+                self.assertIn(f"BUSY: {reason}", out.getvalue())
+
     def test_runner_work_treats_busy_prefix_with_exit_1_as_busy_host(self):
         now = 10000
         slots = ["claude@busybox", "codex@busybox", "agy@freebox"]
@@ -928,6 +953,45 @@ class TestFleet(unittest.TestCase):
             self.assertEqual(usage["cooldown"], {
                 "claude@busybox": now + runner.BUSY_SECONDS,
                 "codex@busybox": now + runner.BUSY_SECONDS,
+            })
+
+    def test_runner_work_benches_host_briefly_when_busy_only_on_cpu(self):
+        now = 10000
+        slots = ["claude@busybox", "codex@busybox", "agy@freebox"]
+
+        def fake_run(command, **kwargs):
+            is_busy = command == [slots[0]]
+            if "stdout" not in kwargs:
+                # Other subprocess calls (e.g. the Windows process check) share this patch.
+                return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+            kwargs["stdout"].write("BUSY: CPU at 93% (cap 85%)\n" if is_busy else "done")
+            return subprocess.CompletedProcess(command, 1 if is_busy else 0)
+
+        with patch.object(config_manager, "config_dir", self.temp_dir), patch.object(
+            config_manager, "get", return_value=None
+        ), patch.object(runner, "available_slots", return_value=slots), patch.object(
+            runner.time, "time", return_value=now
+        ), patch.object(runner, "_share_state", return_value=None), patch.object(
+            remote, "snapshot", return_value=None
+        ), patch.object(runner, "_ssh_env", return_value={}), patch.object(
+            runner, "build_command", side_effect=lambda slot, *args, **kwargs: [slot]
+        ), patch.object(runner.subprocess, "run", side_effect=fake_run):
+            runner.write_job({
+                "id": "busycpu", "prompt": "test", "agent": slots[0],
+                "cwd": str(self.temp_dir), "status": "queued", "tried": [], "created": now,
+            })
+            runner.work("busycpu")
+            job = runner.read_job("busycpu")
+            usage = runner.load_usage()
+
+            self.assertEqual(job["status"], "done")
+            self.assertEqual(job["agent"], "agy@freebox")
+            self.assertEqual(job["attempts"], [{
+                "agent": "claude@busybox", "model": runner.routing.model_for("claude", "standard"), "exit_code": runner.BUSY_EXIT, "error": "BUSY: CPU at 93% (cap 85%)",
+            }])
+            self.assertEqual(usage["cooldown"], {
+                "claude@busybox": now + runner.CPU_BUSY_SECONDS,
+                "codex@busybox": now + runner.CPU_BUSY_SECONDS,
             })
 
     def test_runner_helper_limit_matches_start_of_line_not_quoted_mid_line(self):

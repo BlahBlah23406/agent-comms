@@ -19,6 +19,17 @@ class FakeProc:
         return self.values.pop(0) if self.values is not None else self.value
 
 
+class FakeSelf:
+    """The process running the check; pids 100 and 101 are its parents (shell, sshd)."""
+    pid = 102
+
+    def __init__(self, procs):
+        self.procs = procs
+
+    def parents(self):
+        return [p for p in self.procs if p.pid in (100, 101)]
+
+
 class FakePsutil(types.ModuleType):
     class Error(Exception):
         pass
@@ -30,6 +41,9 @@ class FakePsutil(types.ModuleType):
     def process_iter(self):
         return iter(self.procs)
 
+    def Process(self):
+        return FakeSelf(self.procs)
+
     def cpu_count(self):
         return self.cores
 
@@ -39,6 +53,11 @@ class TestWindowsCpu(unittest.TestCase):
         procs = [FakeProc(0, 800.0), FakeProc(4, 40.0), FakeProc(7072, 160.0), FakeProc(9, 99.0, denied=True)]
         with patch.dict(sys.modules, {"psutil": FakePsutil(procs)}), patch.object(capacity.time, "sleep"):
             self.assertEqual(capacity._windows_process_cpu(), 25.0)
+
+    def test_leaves_out_the_check_and_the_ssh_session_that_started_it(self):
+        procs = [FakeProc(7072, 400.0), FakeProc(100, 200.0), FakeProc(101, 80.0), FakeProc(102, 160.0)]
+        with patch.dict(sys.modules, {"psutil": FakePsutil(procs)}), patch.object(capacity.time, "sleep"):
+            self.assertEqual(capacity._windows_process_cpu(), 50.0)
 
     def test_caps_at_100(self):
         with patch.dict(sys.modules, {"psutil": FakePsutil([FakeProc(5, 2000.0)])}), patch.object(capacity.time, "sleep"):

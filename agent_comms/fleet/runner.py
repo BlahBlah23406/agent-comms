@@ -64,6 +64,7 @@ FAILED_SECONDS = 600
 BROKEN_SECONDS = 6 * 3600
 UNREACHABLE_SECONDS = 300
 BUSY_SECONDS = 600
+CPU_BUSY_SECONDS = 180  # the machine already waited out short bursts before saying so
 BAD_MODEL_SECONDS = 24 * 3600
 SSH_FAILED = 255
 BUSY_EXIT = remote.BUSY_EXIT
@@ -952,9 +953,10 @@ def work(job_id: str):
                 host_slots.append(slot)
             if code == SSH_FAILED:
                 _rest_unreachable_host(host, host_slots)
+            busy_for = CPU_BUSY_SECONDS if output.startswith("BUSY: CPU") else BUSY_SECONDS
             for other in host_slots:
                 if code == BUSY_EXIT:
-                    _cool_down(other, BUSY_SECONDS)
+                    _cool_down(other, busy_for)
                 if other not in job["tried"]:
                     job["tried"].append(other)
         elif broken:
