@@ -63,6 +63,7 @@ class TestOllamaProvider(unittest.TestCase):
         for name in ("ANTHROPIC_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
                      "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"):
             self.assertEqual(env[name], "kimi-k2.7-code")
+        self.assertEqual(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "128000")
         self.assertEqual(runner.job_env("codex", "x"), {})
 
         self.settings.update(ollama_base_url="https://example.test", ollama_key_env="MY_OLLAMA")
@@ -71,6 +72,9 @@ class TestOllamaProvider(unittest.TestCase):
         self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://example.test")
         self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "other")
         self.assertEqual(env["ANTHROPIC_MODEL"], "glm-5.4")
+
+        self.settings["ollama_context_window"] = 200000
+        self.assertEqual(runner.job_env("ollama")["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "200000")
 
     def test_missing_key_makes_local_slot_unusable(self):
         with patch.object(runner, "_which", side_effect=lambda name: "/bin/" + name):

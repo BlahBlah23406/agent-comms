@@ -56,6 +56,9 @@ COMMANDS = {
 }
 DEFAULT_AGENTS = ["claude", "codex", "agy", "ollama"]
 OLLAMA_BASE_URL = "https://ollama.com"
+# Claude Code doesn't know Ollama's models and assumes a 1M-token window; compact well before
+# the real one (GLM/Kimi are 128k-256k) instead of overflowing mid-task.
+OLLAMA_CONTEXT_WINDOW = 128000
 OLLAMA_KEY_ENV = "OLLAMA_CLOUD_KEY"
 OLLAMA_READY_SECONDS = 300
 WINDOW_SECONDS = 5 * 3600
@@ -413,6 +416,7 @@ def ollama_env(model: str) -> Dict[str, str]:
         "ANTHROPIC_API_KEY": "",
         "ANTHROPIC_MODEL": model,
         "CLAUDE_CODE_SUBAGENT_MODEL": model,
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(int(config_manager.get("ollama_context_window") or OLLAMA_CONTEXT_WINDOW)),
     }
     for alias in ("OPUS", "SONNET", "HAIKU"):
         env[f"ANTHROPIC_DEFAULT_{alias}_MODEL"] = model
