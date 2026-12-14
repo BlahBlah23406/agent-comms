@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import platform
+import statistics
 import subprocess
 import time
 from typing import Dict, Optional
@@ -64,30 +65,34 @@ def cpu_percent() -> Optional[float]:
         return None
 
 
-def _windows_process_cpu(seconds: float = 2.0) -> float:
+def _windows_process_cpu(slices: int = 5, seconds: float = 1.0) -> float:
     """CPU used by processes, as Task Manager's process list adds it up.
 
     With Hyper-V/VBS on (Providence), Windows' _Total counter and GetSystemTimes report 0% idle
-    and 100% busy even when processes use ~60%, so a machine looked full all day. Raises when
-    psutil is missing so the caller falls back to the counter."""
+    and 100% busy even when processes use ~60%, so a machine looked full all day. Load there also
+    comes in bursts (50-70% most of the time, 90%+ for a few seconds), so this takes the median of
+    several one-second slices: a short burst doesn't turn work away, a steady high load still does.
+    Raises when psutil is missing so the caller falls back to the counter."""
     import psutil
 
-    procs = list(psutil.process_iter())
+    procs = [p for p in psutil.process_iter() if p.pid != 0]  # pid 0 is the System Idle Process
     for proc in procs:
         try:
             proc.cpu_percent(None)
         except (psutil.Error, OSError):
             pass
-    time.sleep(seconds)
-    total = 0.0
-    for proc in procs:
-        if proc.pid == 0:  # System Idle Process
-            continue
-        try:
-            total += proc.cpu_percent(None)
-        except (psutil.Error, OSError):
-            pass
-    return min(100.0, total / (psutil.cpu_count() or 1))
+    cores = psutil.cpu_count() or 1
+    readings = []
+    for _ in range(slices):
+        time.sleep(seconds)
+        total = 0.0
+        for proc in procs:
+            try:
+                total += proc.cpu_percent(None)
+            except (psutil.Error, OSError):
+                pass
+        readings.append(min(100.0, total / cores))
+    return statistics.median(readings)
 
 
 def free_memory_mb() -> Optional[float]:

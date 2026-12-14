@@ -8,12 +8,15 @@ from agent_comms.fleet import capacity
 
 class FakeProc:
     def __init__(self, pid, value, denied=False):
-        self.pid, self.value, self.denied = pid, value, denied
+        # value: CPU per slice, or a list with one value per call (the first call primes it)
+        self.pid, self.denied = pid, denied
+        self.values = list(value) if isinstance(value, list) else None
+        self.value = value
 
     def cpu_percent(self, interval=None):
         if self.denied:
             raise FakePsutil.Error()
-        return self.value
+        return self.values.pop(0) if self.values is not None else self.value
 
 
 class FakePsutil(types.ModuleType):
@@ -40,6 +43,15 @@ class TestWindowsCpu(unittest.TestCase):
     def test_caps_at_100(self):
         with patch.dict(sys.modules, {"psutil": FakePsutil([FakeProc(5, 2000.0)])}), patch.object(capacity.time, "sleep"):
             self.assertEqual(capacity._windows_process_cpu(), 100.0)
+
+    def test_short_burst_does_not_count_but_steady_load_does(self):
+        # 8 cores; one process at 50% of the machine with a single 95% slice -> median 50
+        burst = FakeProc(7072, [0.0, 400.0, 760.0, 400.0, 400.0, 400.0])
+        with patch.dict(sys.modules, {"psutil": FakePsutil([burst])}), patch.object(capacity.time, "sleep"):
+            self.assertEqual(capacity._windows_process_cpu(), 50.0)
+        steady = FakeProc(7072, [0.0, 720.0, 760.0, 400.0, 720.0, 740.0])
+        with patch.dict(sys.modules, {"psutil": FakePsutil([steady])}), patch.object(capacity.time, "sleep"):
+            self.assertEqual(capacity._windows_process_cpu(), 90.0)
 
     def test_falls_back_to_counter_without_psutil(self):
         with patch.object(capacity.platform, "system", return_value="Windows"), \
