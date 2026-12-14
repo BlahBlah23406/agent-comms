@@ -225,6 +225,28 @@ class TestOllamaProvider(unittest.TestCase):
 
     # Doctor
 
+    def test_leaked_thinking_counts_as_failed_and_moves_on(self):
+        os.environ[runner.OLLAMA_KEY_ENV] = SECRET
+
+        def run(cmd, **kwargs):
+            if cmd[0] == "claude":
+                kwargs["stdout"].write("$ git show feat/x:mathy.py\ndef sub(a, b):</think>add, sub\n")
+                return subprocess.CompletedProcess(cmd, 0)
+            kwargs["stdout"].write("add, mul")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch.object(runner, "_which", side_effect=lambda name: name), patch.object(
+            runner.subprocess, "run", side_effect=run
+        ), patch.object(runner, "pick", return_value="codex"), patch.object(runner, "_cool_down"):
+            runner.write_job({"id": "oll2", "prompt": "list functions", "tier": "light", "agent": "ollama",
+                              "cwd": str(self.temp_dir), "status": "queued", "created": time.time(), "tried": []})
+            runner.work("oll2")
+            job = runner.read_job("oll2")
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["tried"], ["ollama", "codex"])
+        self.assertEqual(job["attempts"][0]["exit_code"], 1)
+        self.assertEqual(job["output"].strip().splitlines()[-1], "add, mul")
+
     def test_doctor_reports_presence_only(self):
         with patch.object(runner, "_which", side_effect=lambda name: "/bin/" + name):
             missing = doctor._check_agent_local("ollama", False)

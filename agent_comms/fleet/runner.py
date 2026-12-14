@@ -89,6 +89,9 @@ OLLAMA_LIMIT = re.compile(
     re.I | re.M,
 )
 TIMED_OUT = re.compile(r"^\[agy\] print timeout after", re.M)
+# An Ollama model whose reasoning leaks into the reply has usually made up its tool calls too
+# (seen live: glm-5.3-flash wrote a fake `git show` transcript instead of reading the file).
+LEAKED_THINKING = re.compile(r"</think>")
 
 # The agent started but can't work at all on that machine (exit code is often still 0).
 BROKEN_PATTERNS = {
@@ -937,6 +940,8 @@ def work(job_id: str):
             failure_output = " " + failure_output
         broken = broken_reason(failure_output, slot, failed=code != 0)
         if TIMED_OUT.search(output[-1500:]) and code == 0:
+            code = 1
+        if provider == "ollama" and code == 0 and LEAKED_THINKING.search(output[-6000:]):
             code = 1
         rejected = routing.model_rejected(output)
         accepted = not limited and not broken and code in (0, -1)
